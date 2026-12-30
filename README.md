@@ -79,6 +79,22 @@ PTP 只提供焦距和 f-number，没有镜头型号，因此：
 3. 「相机」页看 3D 机身与镜头、相机参数、镜头参数与存储卡，点「实时取景」在手机上看取景画面、对焦与快门；「图库」勾选照片后点底部保存条批量保存到相册；「传输」页看进度、累计统计与保存位置。
 4. 保存位置：照片 `Pictures/Tether/`，视频 `Movies/Tether/`，其它 `Download/Tether/`（MediaStore 写入，相册可见）。
 
+## 构建
+
+环境：JDK 17+（本机用 JDK 21）、Gradle 8.13（仓库自带 `gradlew`）、Android SDK Platform 35（`compileSdk = 35`，`minSdk = 29`）、AGP 8.7.3 / Kotlin 2.1.0 / Jetpack Compose。
+
+1. 克隆后把 Android SDK 路径写进项目根目录的 `local.properties`（已忽略提交，或用环境变量 `ANDROID_HOME`）：
+   ```
+   sdk.dir=C\:\\Android\\sdk
+   ```
+2. 构建与测试：
+   ```bash
+   ./gradlew :app:testDebugUnitTest   # 41 项 JVM 单元测试
+   ./gradlew :app:assembleDebug       # debug APK（含演示模式入口）
+   ./gradlew :app:assembleRelease     # release APK（R8 压缩 + debug 签名，可直接安装）
+   ```
+3. 产物在 `app/build/outputs/apk/debug/` 与 `app/build/outputs/apk/release/`。`settings.gradle.kts` 里优先配置了阿里云 Maven 镜像，访问 Google Maven / Maven Central 顺畅时可删掉镜像行。
+
 ## 技术要点
 
 | 功能 | 实现 |
@@ -103,10 +119,11 @@ PTP 只提供焦距和 f-number，没有镜头型号，因此：
 ```
 app/src/main/java/com/tether/d7100/
 ├── ptp/           PTP 协议栈（容器编解码、USB 批量传输、会话/属性/GetObject 流式读取、尼康厂商指令）
-├── camera/        CameraRepository（状态、传输与统计）、Models、LensCatalog、MediaSaver、DemoVideo（演示片段编码）等
+├── camera/        CameraRepository（状态、传输与统计）、Models、LiveViewModels、LensCatalog、MediaSaver、DemoVideo（演示片段编码）等
 ├── ui/            AppRoot（3 Tab）、CameraScreen、Camera3D（GLES 渲染 + 手势 + 动画）、LibraryScreen、ViewerScreen、
-│                  TransfersScreen、ConnectScreen、Components、Theme
-├── util/          Fmt、RawPreview（NEF 内嵌 JPEG 提取）、ExifLite（EXIF 解析 + 演示写入）
+│                  LiveViewScreen、TransfersScreen、ConnectScreen、Components、Theme
+├── util/          Fmt、RawPreview（NEF 内嵌 JPEG 提取）、ExifLite（EXIF 解析 + 演示写入）、
+│                  PhotoFilters（17 款预设颜色矩阵）、LiveViewFrames（取景 JPEG 解包）
 └── assets/models/ body.tmesh、bodycap.tmesh、lens50.tmesh、lens18.tmesh、
                    decals.png、decals_body.tmesh、decals_bodycap.tmesh、decals_lens50.tmesh、decals_lens18.tmesh
 ```
@@ -120,4 +137,4 @@ app/src/main/java/com/tether/d7100/
 - 真机连接排障：19:31 OpenSession 读超时→重试写超时；19:39 加 `setInterface` 后首条写也超时（已删除 `SET_INTERFACE`）；随后发现 OpenSession 用了 txId=1（尼康要求 0）已修正（`PtpSession.openSession/recover` 固定 txId=0，日志新增「连接流程 v6」标记便于确认版本）。相机被异常会话/`SET_INTERFACE` 卡住时必须先拔插 USB 或相机开关机。待真机复测。
 - 刷新实测截图：弹性下拉中途网格整体下移 + 进度环淡入（`211-elastic-pull.png`）、拉过阈值进度环填满（`212-elastic-over.png`）、松手后加载圈旋转并保持下移（`213-elastic-refreshing.png`）、结束后弹簧复位；短拉未过阈值会回弹且不触发；正常滚动/点击缩略图不受影响。演示模式 `launchCatalog` 会模拟 900ms 的 Loading 以便验证刷新态。
 - MuMu 模拟器实测截图（`shots/`）：提亮聚光后的暗色主卡（`190-crop.jpg`）、光圈环拍摄参数卡（`195-crop.jpg`）、50mm f/1.8 与无镜头状态下的仪表盘（`196-crop.jpg`、`197-crop.jpg`）；此前的图库分页/视频播放（`161-library.png`、`162-video-playing.png`、`164-video-info.png`、`171-video-playing-bar.jpg`）等截图仍保留在 `shots/`。
-- **仍待真机验证**：真实 D7100 的 USB 枚举、PTP 时序、镜头参数上报（快门功能已从 UI 移除）。如果连不上，请把连接页「诊断日志」截图发给开发者。
+- **仍待真机验证**：真实 D7100 的 USB 枚举与 PTP 时序，以及镜头参数上报、实时取景（0x9201 / 0x9203）、对焦（0x90C1）与快门（0x9207 等）这些厂商指令的兼容性；模拟器演示模式已覆盖全部界面流程。如果连不上或取景报错，请把连接页「诊断日志」及取景页错误文案截图发给开发者。
