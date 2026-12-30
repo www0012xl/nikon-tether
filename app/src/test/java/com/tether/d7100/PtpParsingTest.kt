@@ -1,0 +1,131 @@
+package com.tether.d7100
+
+import com.tether.d7100.ptp.Ptp
+import com.tether.d7100.ptp.PtpContainer
+import com.tether.d7100.ptp.PtpPacket
+import com.tether.d7100.ptp.PtpReader
+import com.tether.d7100.util.Fmt
+import com.tether.d7100.util.RawPreview
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PtpParsingTest {
+
+    @Test
+    fun commandContainerEncodingLayout() {
+        val bytes = PtpContainer(Ptp.CONTAINER_COMMAND, Ptp.OP_GET_OBJECT_INFO, 7, intArrayOf(42)).encode()
+        assertEquals(16, bytes.size)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(16, buf.int)
+        assertEquals(Ptp.CONTAINER_COMMAND, buf.short.toInt())
+        assertEquals(Ptp.OP_GET_OBJECT_INFO, buf.short.toInt())
+        assertEquals(7, buf.int)
+        assertEquals(42, buf.int)
+    }
+
+    @Test
+    fun dataContainerIsPayloadNotParams() {
+        val payload = byteArrayOf(1, 2, 3, 4, 5, 6, 7)
+        val total = 12 + payload.size
+        val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(total)
+        buf.putShort(Ptp.CONTAINER_DATA.toShort())
+        buf.putShort(0x1008.toShort())
+        buf.putInt(3)
+        buf.put(payload)
+        val p = PtpPacket.parse(buf.array())
+        assertEquals(Ptp.CONTAINER_DATA, p.type)
+        assertEquals(0, p.params.size)
+        assertArrayEquals(payload, p.payload)
+    }
+
+    @Test
+    fun responseContainerKeepsParams() {
+        val buf = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(16)
+        buf.putShort(Ptp.CONTAINER_RESPONSE.toShort())
+        buf.putShort(Ptp.RC_OK.toShort())
+        buf.putInt(9)
+        buf.putInt(0x1234)
+        val p = PtpPacket.parse(buf.array())
+        assertEquals(Ptp.RC_OK, p.code)
+        assertEquals(1, p.params.size)
+        assertEquals(0x1234, p.params[0])
+    }
+
+    @Test
+    fun ptpStringPlaysBackUcs2WithNul() {
+        // "AB\0"
+        val data = byteArrayOf(3, 'A'.code.toByte(), 0, 'B'.code.toByte(), 0, 0, 0)
+        assertEquals("AB", PtpReader(data).string())
+        assertEquals("", PtpReader(byteArrayOf(0)).string())
+    }
+
+    @Test
+    fun signedExposureBiasIsSignExtended() {
+        // -100 as little-endian int16 => -0.1 EV after /1000
+        val rd = PtpReader(byteArrayOf(0x9C.toByte(), 0xFF.toByte()))
+        assertEquals(-100, rd.i16())
+    }
+
+    @Test
+    fun exposureAndApertureScaling() {
+        // 1/125 s expressed in 0.1 ms units = 80
+        val shutter = 80.0 / 10000.0
+        assertEquals(125L, Math.round(1.0 / shutter))
+        // f/2.8 encoded as 280
+        assertEquals(2.8, 280.0 / 100.0, 1e-9)
+    }
+
+    @Test
+    fun nefEmbeddedJpegIsExtractedFromTiffIfd() {
+        val jpeg = ByteArray(2048)
+        jpeg[0] = 0xFF.toByte(); jpeg[1] = 0xD8.toByte()
+        jpeg[2046] = 0xFF.toByte(); jpeg[2047] = 0xD9.toByte()
+        val jpegOff = 64
+        val total = jpegOff + jpeg.size
+        val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put('I'.code.toByte()); buf.put('I'.code.toByte())
+        buf.putShort(42)
+        buf.putInt(8) // IFD0 offset
+        // IFD0: 2 entries
+        buf.position(8)
+        buf.putShort(2)
+        buf.putShort(0x0201); buf.putShort(4); buf.putInt(1); buf.putInt(jpegOff)
+        buf.putShort(0x0202); buf.putShort(4); buf.putInt(1); buf.putInt(jpeg.size)
+        buf.putInt(0) // next IFD
+        buf.position(jpegOff)
+        buf.put(jpeg)
+        val out = RawPreview.extractJpeg(buf.array())
+        assertArrayEquals(jpeg, out)
+    }
+
+    @Test
+    fun rawPreviewFallsBackToScanningForLargestJpeg() {
+        val big = ByteArray(40).also {
+            it[0] = 0xFF.toByte(); it[1] = 0xD8.toByte(); it[2] = 0xFF.toByte()
+            it[38] = 0xFF.toByte(); it[39] = 0xD9.toByte()
+        }
+        val small = ByteArray(12).also {
+            it[0] = 0xFF.toByte(); it[1] = 0xD8.toByte(); it[2] = 0xFF.toByte()
+            it[10] = 0xFF.toByte(); it[11] = 0xD9.toByte()
+        }
+        val blob = ByteArray(5) + small + ByteArray(3) + big + ByteArray(4)
+        val out = RawPreview.extractJpeg(blob)
+        assertArrayEquals(big, out)
+        assertNull(RawPreview.extractJpeg(ByteArray(32)))
+    }
+
+    @Test
+    fun formattingHelpers() {
+        assertEquals("5.0 MB", Fmt.bytes(5 * 1024 * 1024L))
+        assertEquals("2026-12-30 09:08:07", Fmt.ptpDate("20261230T090807"))
+        assertEquals("2.8", Fmt.trimNumber(2.8, 1))
+        assertEquals("50", Fmt.trimNumber(50.0, 1))
+    }
+}

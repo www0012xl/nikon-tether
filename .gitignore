@@ -1,0 +1,26 @@
+# Gradle / Kotlin build output
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Local machine config (SDK path)
+local.properties
+
+# Packages / signing material
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Temp / logs
+*.log
+shots/_*

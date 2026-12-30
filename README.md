@@ -1,0 +1,123 @@
+# Tether — Nikon D7100 USB 有线传输（Android）
+
+极简 Apple 风格界面 + 原生 PTP/USB 协议栈 + 真实建模的 3D 相机：把尼康 D7100 用 OTG 线直连安卓手机，
+浏览相机存储卡里的 NEF / JPG / MOV，同一张照片的 JPG+RAW 合并成一个格子、按格式批量保存到手机相册，
+查看实时相机参数（含闪光灯模式）与照片 EXIF 详情（含闪光结果），并在首页用可 360° 旋转的真实 3D 模型展示机身与镜头。
+
+- 语言 / 栈：Kotlin · Jetpack Compose · 自研 PTP over USB（无第三方相机 SDK）· OpenGL ES 2.0（自写 PBR 风格 shader，无 3D 引擎依赖）
+- minSdk 29（Android 10+），targetSdk 35
+- 安装包：`../Tether-v1.0-release.apk`（约 8.1 MB，R8 压缩，debug 签名可直接安装）
+  调试 / 演示包：`../Tether-v1.0-debug.apk`（仅 debug 包带「演示模式」与「换镜头演示」）
+
+## 三个 Tab
+
+| Tab | 内容 |
+| --- | --- |
+| **相机** | 居中最大宽度 560dp 的卡片流：① **暗色影棚主卡**（`#0C0D10`，30dp 圆角，投影）——顶部 NIKON 小字 + D7100 大字 + 玻璃质电量胶囊（图标 + 百分比），中间 3D 舞台（1.72:1，GL 内暗色影棚背景：两级衰减的石板蓝聚光（中心 `vec3(0.390,0.425,0.505)`，机身后方柔光让黑色机身/镜头有清晰剪影与轮廓光）+ 地面接触阴影；默认向左倾斜 24°，拖动 360° 旋转、惯性、轻点回正），底部显示镜头识别状态与镜头型号（未识别时显示「未识别到镜头 / 机身盖已装上」），右下角小字 `FW 1.00`（演示环境带「演示」小标）；主卡下方是 **实时取景入口卡**（黑色圆角图标块 + 白色摄像机图标，标题「实时取景」，副标题「手机上看取景画面 · 对焦 · 快门」，右侧箭头）；② **拍摄参数卡**——标题 + 绿色「实时」标记，左侧为 **光圈环仪表盘**（270° 圆弧、f/1.8…f/22 共 8 个等距档位刻度、蓝色高亮弧段与随光圈滑动的小圆钮，圆心显示 `f/4.5` +「光圈」），右侧四行参数（焦距 / 快门 / ISO / 曝光补偿，左标签右数值）；③ **闪光灯卡**——标题 +「实时」标记，左侧圆角图形块（有闪光模式且非关闭时橙黄渐变底 + 白色闪电，关闭/无数据时浅灰底），右侧「闪光模式」小标题 + 22sp 大字（强制闪光 / 自动闪光 / 闪光关闭 / 防红眼自动 / 防红眼补光 / 外接同步）+ 一行说明；④ **机身设置卡**——标题 + 「刷新」文字按钮，逐行列出相机通过标准 PTP 属性提供的机身设置（光圈 / 快门 / ISO / 曝光补偿 / 曝光模式 / 测光模式 / 对焦模式），右侧为当前值；机身标记可写且给了枚举可选值的项带右箭头，点开底部选择弹层：列出允许值（当前值高亮 + 对勾），点一项即发 `SetDevicePropValue` 写入并回读确认，失败时给出中文短提示（如「机身拒绝修改（当前拍摄模式或机身开关不允许）」），不直接暴露原始错误码；只读项（如范围型的曝光补偿）只展示不可点。⑤ **存储卡**——标题 + 卡类型 + 文件数、32sp 大字可用空间（数字与单位分字号）、可拍张数、8dp 占用条与「已用 / 共」图例。底部通栏白色描边「断开相机」长条；顶部「已连接」为绿色胶囊。说明类文案（3D 来源、拖拽提示、来源署名等）均已去掉。 |
+| **图库** | 目录**边扫描边显示**：`launchCatalog` 按句柄倒序（最新在前）逐个 `GetObjectInfo`，每 6 条或 200ms 发布一次 `_objects`，点开图库立刻能看到网格并陆续填充（头部显示「正在读取 done/total」）；每格先显示相机 `GetThumb` 小缩略图，目录读完后在后台逐格升级为尼康 `0x90C4` 大缩略图（约 1600px，缓存 `.lg.jpg`，相机不支持时自动停用不再询问）。按**拍摄时间倒序**排列（最新在前，时间相同按文件句柄），一次只组合/加载 **18 项（6 排）**，滑到接近底部自动追加下一页（底部有「继续下滑加载更多 · 已显示 x / y」提示）；JPG 与 NEF 按主文件名合并，左下角标 `JPG+RAW`；视频在左下角带 **▶ 播放角标**（纯视频组显示 `▶ MOV`）；**下拉刷新**为自绘弹性下拉（`PullRefreshController` 嵌套滚动 + `PullSpinner`，无第三方库）：列表在顶部时下拉，整个网格按橡皮筋曲线整体下移（越拉越沉，上限 150dp），下拉露出的空隙里淡入一个 22dp 墨色小转圈（下拉时进度环随拉动填充，松手过阈值后变成旋转的加载圈并停在 58dp）；松手未过阈值（68dp）用弹簧回弹，过阈值触发 `onRefresh` 并在加载状态结束后弹簧回位。没有文字条、没有悬浮白卡，不遮挡缩略图；每格左上角自带选择圆钮（长按也可选中）。选中后底部浮条 `保存 N 项 …`；批量保存面板默认只显示**一条**优先格式（默认「仅保存 JPG」），**长按该条**会果冻式挤压回弹并展开另外两种格式；选过的格式会被记住，下次作为优先条。内容宽度同样居中 560dp。 |
+| **传输** | 概览主卡（进行中显示整体进度、总速度、剩余时间；空闲/完成显示累计保存统计）+ 进行中/失败/已完成分区列表 + 「保存位置」说明卡（Pictures/Tether、Movies/Tether、Download/Tether）+ 「手机存储」卡（StatFs 读取可用/总容量与占用条）。累计保存的文件数与大小通过 `SharedPreferences` 跨会话保留。内容宽度居中 560dp。 |
+
+> 「远程操控」Tab 已整体删除（不包含快门控制功能）。
+
+## 3D 机身、镜头与机身盖
+
+| 部件 | 来源（均为 CC-BY，可自由使用，需署名） | 规模 |
+| --- | --- | --- |
+| **D7100 单机身** | Sketchfab《Nikon D7100 SLR Camera + Nikkor 50mm 1.8D Lens》的 `D7100.*` 部件（作者 Paul，原始 Blend Swap 作者 swmo），经 Objaverse 归档下载 | 18.2 万三角面、16 组材质 |
+| **50mm f/1.8D 镜头** | 同一模型的 `Nikkor50mm1.8D.*` 部件，与机身天然对位 | 20.2 万三角面、8 组材质 |
+| **18-140mm 变焦镜头** | Sketchfab《Camera Nikon D7100》的镜头部件（作者 euforia.agencia），独立光轴对齐后装到 D7100 卡口 | 1.18 万三角面 |
+| **机身盖（bodycap.tmesh）** | 程序化生成（`../.tmp/make_bodycap.py`）：绕光轴旋成带滚花外圈、平口沿、内凹面板与中央凸台的黑色塑料盖，按机身卡口实测圆心 (0.19, -0.15) 与 z=0.586 卡口平面定位 | 8,800 三角面，1 组哑光黑材质 |
+
+- **换镜头动画**（1500 ms）：旧镜头边向右上方平移（x+1.05 / y+0.88 / z+0.10）边淡出；中途机身盖短暂淡入盖住空卡口（避免露出中空卡喉），新镜头从右前上方淡入并缓动落位到卡口、机身轻微下沉回弹；识别不到镜头时显示机身 + 机身盖。
+- **切 Tab 不丢模型**：缓存解析后的网格、每次 `onSurfaceCreated` 都向当前 EGL 上下文重新上传 VBO/IBO（之前缓存里 `uploaded=true` 导致新上下文无几何可画，从图库返回相机页时模型消失）。
+- **流畅度**：网格用 VBO/IBO 静态上传；场景先渲染到最长边 720px 的离屏 FBO 再线性放大；近远裁剪面收紧到 1.6–24 提升 16 位深度缓冲精度；3D 舞台触摸期间临时禁用外层页面滚动。拖动实测模拟器单帧约 5–11 ms。
+- **暗色影棚舞台**：GL 内先画径向聚光背景（两级衰减：中心石板蓝 `vec3(0.390,0.425,0.505)` → 中间 `vec3(0.170,0.190,0.235)` → 边缘 `#0C0D10`，在舞台四边/四角衰减到与主卡底色一致，无可见矩形接缝）+ 随画幅自适应宽度的椭圆接触阴影，再画模型；主光、环境光与边缘 Fresnel 轮廓光（`vec3(0.085,0.095,0.120) * rim`）提亮，黑色机身/镜头在暗背景上有清晰剪影与高光层次。
+- **机身与镜头标识（贴花系统）**：模型本身只有材质没有印字，标识由 `../.tmp/make_decals.py` 从真实 D7100 / 两支镜头的标识排版生成——用射线投射把文字平面（正/背/顶）与文字圆柱面（镜筒环带、前压圈环、镜头光圈环）贴合到网格表面，输出到 2048×2048 `decals.png` RGBA 图集和四个独立网格 `decals_body.tmesh` / `decals_bodycap.tmesh` / `decals_lens50.tmesh` / `decals_lens18.tmesh`（带 UV，世界坐标与本体一致，随镜头动画一起位移/淡出）：
+  - 机身正面：五棱镜上的 **Nikon** 斜体字、右侧 **D7100** 徽标、**DX** 小标、闪光灯按钮闪电图标、**BKT**；
+  - 机身顶部：模式拨盘上的 P / S / A / M / AUTO（绿）/ SCENE / EFFECTS / U1 / U2，释放模式拨盘上的 S / CL / CH / Q / 自拍定时图标 / Mup，± 曝光补偿与测光图标，热靴上的 Nikon；
+  - 机身背面：LCD 下方 Nikon、左列按键 MENU / WB / QUAL / ISO / i、回放与删除图标、OK、Lv、info、AE-L/AF-L 等；
+  - **机身盖**：中心圆盘上的白色 Nikon 标志（`decals_bodycap.tmesh`，仅在无镜头/换镜过渡、机身盖可见时随盖一起绘制与淡入淡出）；
+  - 50mm f/1.8D 镜头：前压圈环形文字「AF NIKKOR 50mm 1:1.8D」+「MADE IN CHINA」、光圈环刻度 22…1.8、距离刻度、金色 D 标；
+  - 18-140mm 镜头：前压圈环形文字「AF-S DX NIKKOR 18-140mm 1:3.5-5.6G ED」+ 金色 VR、变焦刻度 18/24/35/50/70/105/140、距离刻度、ED / SWM / VR 金标。
+  - 渲染：贴花用 alpha 混合、关闭深度写入（不透明白字与金色字），随所属部件（机身 / 镜头）同一个模型矩阵，所以换镜头动画里标识跟着镜头飞出/淡入。
+- **已知取舍**：18-140 用的是另一模型的变焦镜头部件，精度弱于机身；贴花位置为人工按模型坐标标定，极近特写时与原厂印刷排版会有细微差异。曾用 TripoSR 做单图 3D 重建，形体糊成一团，已弃用。
+
+## 镜头识别与换镜头
+
+PTP 只提供焦距和 f-number，没有镜头型号，因此：
+
+1. App 用 `SharedPreferences` 记住上一次确认的镜头型号；每次开机连上，先把上次的镜头装到 3D 模型上。
+2. 第一轮焦距/光圈上报（约 0.7 秒）后判断——只对两支镜头建模：
+   - `AF-S DX NIKKOR 18-140mm f/3.5-5.6G ED VR`：焦距 18–140，最大光圈随焦距 3.5→5.6 线性变化
+   - `AF NIKKOR 50mm f/1.8D`：焦距约 50，最大光圈 f/1.8（可收缩到更小）
+   - 当前镜头物理上做不到的组合（例：18-140 上报 f/1.8，或 50/1.8 上报 70mm）→ 判定已换镜并播放飞出/飞入动画，记住新镜头；两支都成立的组合保持上次判断；都匹配不上 → 只显示机身 + 机身盖；连续两轮异常才触发。
+3. **未在真机 D7100 验证**：若相机在 PTP 下不暴露 `0x5008`/`0x5007`，3D 舞台会停在缓存镜头或机身盖，需要看连接页诊断日志确认。
+
+## 图片 / 视频查看页
+
+点击图库任意一格进入全屏：内容按真实宽高比居中摆放，四周是**多层羽化的柔和投影**（向下偏移，无硬边方框）+ 1px 渐变亮边，在虚化背景上自然浮起；背景是当前图片/视频缩略图的虚化版本，左右滑动切换时交叉渐变。
+
+- **照片**：点开即先显示已缓存的大缩略图占位（网格升级过的基本秒开），**只有当前这一张**会再按需下载原图（JPG 原文件 / NEF 原文件取内嵌全尺寸 JPEG），解码到最长边 3200px、ARGB_8888 后替换显示，底部显示「正在加载原图 xx%」小胶囊；左右相邻页只读缓存缩略图不下载原图。**缩放**：双指捏合 1x–5x（以双指中心为锚点）、放大后单指拖动平移（限制在原图范围内，不露边）、双击在 1x 与 2.6x 间切换（以点击点为锚点）；放大状态下单指拖动被缩放手势吃掉，不会误触翻页/上滑参数/下滑退出，缩回 1x（或双击还原）后恢复；未放大时不拦截任何手势；视频页不启用缩放。预览缓存目录超过 700MB 时按最旧优先清理（含内存缓存）。右上角「滤镜」圆钮（视频页隐藏）打开滤镜面板：横向预设条共 17 款（原图 / 标准 / 鲜艳 / 自然 / 人像 / 风景 / 平面 / 单色 / 黑白 / 胶片 / 暖调 / 冷调 / **暖黑白 / 黑白胶片 / 青胶片 / 电影 / 暮色**，前几项为尼康优化校准风味近似，缩略图实时套用当前滑块参数）、亮度 / 对比度 / 饱和度三条滑块（-1…1）、「重置」、若之前的页已套滤镜则出现蓝色「沿用上一张」一键套用、**导出质量**三档（高 95 / 标准 88 / 小体积 76），以及「保存滤镜版到相册」（按所选质量把效果烘焙成 `<原名>_<预设>.jpg` 写入 Pictures/Tether，JPEG 原图会复制原 APP1 EXIF 段，NEF 用内嵌 JPEG；导出走本地颜色矩阵，不动相机）。**长按照片 360ms 对比原图**：套了滤镜的照片长按后临时显示未调色原图、照片顶部出现「原图」小标，松手恢复，且不吞掉翻页/缩放/上下滑手势。面板底部小字提示「长按照片可对比原图 · 导出为相册副本，不改动相机文件」。滤镜按照片记住，切页时面板自动收起，面板打开时上滑不再开参数面板、下滑先收滤镜面板再退出。上滑展开底部「拍摄参数」面板：顶部区块 **拍摄信息**（由照片 EXIF 读出，按 **闪光灯 → 焦距 → 光圈 → 快门 → ISO → 曝光补偿 → 镜头** 排序，闪光灯如「已闪光 · 强制闪光 · 回光已检测」）再拼接 **文件信息**（文件名/格式/尺寸/大小/拍摄时间/保存位置）。面板只露出前几行（列表视口最高 218dp，约 4 行 + 第 5 行淡出），底部有渐变遮罩 + 「上滑查看更多」提示，在列表内上滑滚动看其余（滚到底后渐变与提示自动消失）；保存按钮固定在底部。演示 JPEG 也写入了真实格式的 EXIF（闪光结果随张数轮换）；视频与无 EXIF 的图不显示拍摄信息区块。面板提供「保存 JPG / 保存 RAW / 再存一份」，显示进度与已保存状态；下滑一次收起参数面板，没有参数面板时再下滑直接退出预览。
+- **视频**：进入页面后自动读取本地可播放副本（真机：从相机 PTP 流式下载到 `cache/videos`，显示下载百分比；演示模式：设备端 `MediaCodec` 现场编码 3 秒 H.264 演示片段并缓存），用 `TextureView + MediaPlayer` 播放；**点击画面播放/暂停**，底部控制条有播放/暂停键、`当前时间 / 总时长` 和可点可拖的进度条，暂停/结束时中央出现播放/重播圆钮；滑到其他页或打开参数面板会自动暂停；上滑参数、下滑收起/退出与照片一致。顶部提示在视频页显示「点击播放 / 暂停 · 上滑查看参数 · 下滑退出」。
+
+## 实时取景（Live View）
+
+相机首页点「实时取景」进入全屏深色取景页（`ui/LiveViewScreen.kt`），用尼康 PTP 取景命令把画面实时投到手机上：
+
+- **画面**：`GetLiveViewImg (0x9203)` 返回「厂商状态头 + JPEG」的负载，`LiveViewFrames.extractJpeg` 在 4 KiB 窗口内定位 JPEG `SOI`（跳过 `FF D8 FF 00/FF` 假标记）、裁掉尾部 NUL、校验 `EOI` 后解码；舞台按宽高 **fit 居中**（竖屏以宽为准、横屏以高为准，不溢出盖住顶栏/按钮），圆角 16dp、1dp 亮边。顶栏标题「实时取景」+ 子状态（正在启动取景… / Nikon 实时画面 · USB / 快门工作中…），右侧胶囊显示绿色脉动圆点 + `11.6 fps · 720×480`（拍摄中变橙「拍摄中」）。画面下方 4 枚曝光胶囊（光圈 / 快门 / ISO / 焦距，实时跟随相机参数流）。
+- **对焦**（左）：发尼康 `AfDrive (0x90C1)`，先试一个参数 `0xFFFFFFFF`（立即驱动），被拒再试无参数；按钮内转圈 + 标签「对焦中…」，结束后居中消息胶囊显示结果（对焦完成 / 未合焦 / 该机身不支持 PTP 自动对焦…，2.2s 后消失）。机身声明 `DeviceReady (0x90C8)` 时轮询等镜头驱动结束。
+- **快门**（中）：白色双环快门键。点击后先 `stopLiveViewAndWait()` 停流（`EndLiveView 0x9202` + `ChangeCameraMode(0)`）→ 走原有 `capture()` 拍摄流水线（多级快门回退、事件/句柄找新文件、自动保存）→ 拍完自动 `startLiveView()` 恢复取景，消息胶囊显示「已拍摄 DSC_xxxx.JPG」（演示为合成照片）。拍摄期间画面压暗 + 转圈 + 「正在拍摄…」，顶栏变「拍摄中」。
+- **退出**（右）与顶栏下拉钮 / 系统返回键：停流并关闭覆盖层；离开页面（DisposableEffect）也会停流。覆盖层吞掉空白点击，不会误触底层 Tab。
+- **启动流程**：若机身声明 `LiveViewProhibitCondition (0xD1A4)` 先读禁止条件（非 0 直接报中文原因与位掩码）→ 若声明 `ChangeCameraMode (0x90C2)` 发 `1`（退出时发 `0`）→ `StartLiveView (0x9201)`（`DeviceBusy 0x2019` 重试，最多 ~5s）→ 可选 `DeviceReady` → 循环 `GetLiveViewImg`（每次 2500ms 超时；`0x2019`/`0xA00B NotLiveView` 视为未就绪每 60ms 重试，连续 90 次仍无画面报错；USB 连续失败 3 次退出）。帧率用 EMA 平滑。结束时 finally 必发 `EndLiveView`。
+- **错误态**：橙色提示图标 + 中文原因（如「相机当前不允许实时取景」「相机没有响应实时取景请求」「该机身未提供实时取景命令」）+ 一行详情（含响应码/禁止条件）+ 通用建议 + 「重试」按钮，不直接甩原始错误码。
+- **演示模式**：`runDemoLiveView` 用 Canvas 逐帧绘制渐变天空、漂移太阳、山丘、路面与滑动标记（720×480，约 11 fps），可完整验证画面、对焦消息、拍摄与自动恢复取景。
+
+## 使用步骤
+
+1. 相机菜单 `设置 → USB` 选择 **PTP / MTP**。
+2. 用 OTG 线把 D7100 接到手机；App 自动识别尼康设备（VID `0x04B0`），首次弹系统 USB 授权点允许。
+3. 「相机」页看 3D 机身与镜头、相机参数、镜头参数与存储卡，点「实时取景」在手机上看取景画面、对焦与快门；「图库」勾选照片后点底部保存条批量保存到相册；「传输」页看进度、累计统计与保存位置。
+4. 保存位置：照片 `Pictures/Tether/`，视频 `Movies/Tether/`，其它 `Download/Tether/`（MediaStore 写入，相册可见）。
+
+## 技术要点
+
+| 功能 | 实现 |
+| --- | --- |
+| 相机内浏览 | PTP `GetObjectHandles` + `GetObjectInfo`；`groupObjects` 按主文件名合并 JPG+NEF |
+| 缩略图 | PTP `GetThumb`，内存 LruCache + 磁盘缓存，单线程队列、淡入 |
+| 大图预览 / 原图 | 网格与查看页占位走尼康 `0x90C4` 大缩略图（约 1600px，`PtpSession.largeThumbSupported` 记录 0x2005 不支持后不再请求），不支持时回退 `GetThumb` 小图；查看页仅当前页按需下载完整对象（`loadFullPreview`：JPG 直接解码，NEF 提取内嵌 JPEG，解析 TIFF IFD `0x0201/0x0202`，失败则扫描最大 JPEG 流），`inSampleSize` 取 2（6000px→3000px）按 ARGB_8888 解码，避免之前 maxDim=2400 时被降到 1500px 的糊感 |
+| 目录读取 | `getObjectHandles` 后按句柄倒序逐个 `GetObjectInfo`，每 6 条/200ms 发布一次 `_objects`（`LibraryScreen` 头部显示读取进度）；`GroupGrid` 的 `visibleCount` 只增不减（`rememberUpdatedState`+`derivedStateOf`），新数据追加在末尾不跳动、已加载页数不被重置 |
+| 批量传输 | `GetObject` 流式读取（16 KiB 分块）直写 MediaStore；每 150 ms 更新进度与平滑速度；取消后清端点 + 重开 PTP 会话恢复 |
+| 连接容错 | **OpenSession 的 TransactionID 必须为 0**（PTP-1.1 规定；尼康机身对非 0 的 OpenSession 静默丢弃：bulk 写被 ACK 但永远没有响应容器，后续命令从 id 1 继续）；**严禁 `setInterface`**：真机上对 PTP 接口发 `SET_INTERFACE` 会让相机端点停工（前两条 bulk OUT 被 ACK 后全部 NAK、bulk IN 永远超时，只能拔插恢复）。`PtpUsbTransport.open(recover)` 首次连接严格走 `openDevice → claimInterface(force) → 写命令 → 读回复`，中间不做任何控制传输；重试时 recover=true 才 `CLEAR_FEATURE(ENDPOINT_HALT)` 两个批量端点 + 丢弃 IN 管道残留响应 + 预读中断事件。`openPtp()` 最多 3 次尝试（每次新 transport）：第 1 次标准 OpenSession→GetDeviceInfo；第 2 次带恢复清理后同样顺序；第 3 次带恢复并改为先会话外 GetDeviceInfo 再 OpenSession；仅在 session 真正打开时才 CloseSession；每步日志含耗时（ms）。**bulk IN 读取永远用 16KB 大缓冲**并保留剩余字节（`readFully` 走 `rxBuf` 缓存）：按需只请求 12 字节时若相机包更大，URB 会 -EOVERFLOW/STALL，`bulkTransfer` 立即返回 -1 且数据丢失；读取在 150ms 内立即失败时判为 STALL→清该端点 halt 再短读重试一次，失败文案区分「立即失败（STALL 或数据溢出）」与「超时」并带耗时 ms。`cmdPacket` 校验响应 txId（丢弃过期响应），OpenSession/GetDeviceInfo 超时 8s/6s（首次 OpenSession 的 bulk **写**也按 8s 等，刚枚举完的相机会 NAK 几秒才 ACK，不能 5s 就放弃），检测到 USB 附着后至少等 1.5s 再发第一条命令（日志「等待相机 USB 初始化（xxxx ms）…」），读写异常文案带端点地址与字节进度；日志首行「连接流程 v8」用于确认版本 |
+| 实时镜头参数 | `GetDevicePropDesc` 探测后每 700 ms 轮询：`0x5008` 焦距、`0x5007` 光圈(×100)、`0x500D` 快门(0.1 ms)、`0x500F` ISO、`0x5010` 曝光补偿(s16, 1/1000 EV)、`0x500E` 模式(1-4→M/P/A/S)、`0x5001` 电量 |
+| 滤镜 / 调色 | `PhotoFilters`：17 款预设用 4x5 颜色矩阵描述（饱和度/对比度/亮度/暖度/提黑/单色），`matrixOf` 纯浮点运算；Compose 预览用 `ColorFilter.colorMatrix`（长按对比时临时换成恒等矩阵），导出用 `android.graphics.ColorMatrix` + Canvas 重绘后按所选质量 JPEG 95/88/76（`exportFilteredCopy(obj, spec, quality)`，日志含质量），再用 `ExifLite.copyExif` 把原 JPEG 的 APP1 段搬回新文件，经 `MediaSaver` 写入相册并计入累计保存；长按对比用 `Modifier.compareOriginal`（`awaitEachGesture` 360ms 未移动且未多指则回调 true，全程不 consume，不干扰翻页/缩放/上下滑）；「沿用上一张」由 `filters` 状态映射向前找最近一张非恒等滤镜 |\n| 实时取景 | `PtpSession.tryOperation`（单次事务不重试忙）；`CameraRepository.liveView: StateFlow<LiveViewState>`（phase / frame / frameWidth×Height / fps / frames / focusing / focusMessage / error / detail）；`startLiveView`（token 代次防旧会话的 finally 覆盖新会话）/ `stopLiveView` / `stopLiveViewAndWait` / `liveViewFocus` / `captureFromLiveView`（停流→capture→等终态）；`LiveViewFrames.extractJpeg` 纯函数解包 0x9203 负载；帧发布时保留 focusing/focusMessage；`LiveViewScreen.kt` 用 `BoxWithConstraints` 适配横竖屏；演示模式 Canvas 合成帧，对焦 650ms 后给消息 |
+| 机身设置（PTP 属性） | `PtpSession.getDevicePropDesc` 解析 FormFlag（0 无 / 1 范围 min-max-step / 2 枚举值列表），`PtpPropDesc.writable` = GetSet==0；`setDevicePropValue(0x1016)` 先发 Command 容器再发 Data-out 容器（按数据类型编码 u8/u16/u32/u64/PTP 字符串）后读响应；`CameraRepository.cameraSettings` 只读取 `DeviceInfo.properties` 声明支持的标准属性（0x5007/0x500D/0x500F/0x5010/0x500E/0x500B/0x500A），仅「可写 + 枚举选项 > 1」才开放选择弹层，写入后回读确认并更新状态流；演示模式有一份假设置可调 |
+| 实时闪光模式 | 同一轮询读 PTP 标准属性 `0x500C FlashMode`（0x0001 自动 / 0x0002 关闭 / 0x8001 强制 / 0x8002 红眼自动 / 0x8003 红眼补光 / 0x8004 外接同步）；机身不支持该属性时卡片显示「等待数据」而不报错；热靴外接闪光灯的参数不在机身 PTP 属性里，所以不展示 |
+| 照片 EXIF（闪光详情） | `ExifLite` 自带的轻量 JPEG APP1/TIFF 解析器（小端/大端均支持，越界安全）：`0x9209 Flash` 位域（bit0 是否闪光、bit1-2 回光检测、bit3-4 模式、bit5 无闪光功能、bit6 防红眼）、`0x920A` 焦距、`0x829D` 光圈、`0x829A` 快门、`0x8827` ISO、`0x9204` 曝光补偿、`0xA434` 镜头型号；只读预览缓存的前 96 KiB（`.bin` 优先，其次 `0x90C4` 大缩略图 `.lg.jpg`；NEF 从内嵌 JPEG 读），不额外下载；演示模式用 `ExifLite.inject` 给合成 JPEG 写入 APP1 EXIF |
+| 镜头识别 | `LensCatalog`：18-140 与 50/1.8D 的可行域判断 + 上次镜头缓存 |
+| 批量保存偏好 | `CameraRepository.saveMode` / `setSaveMode()`：`SharedPreferences` 键 `save_mode`，默认 `JPG_ONLY` |
+| 累计保存统计 | `CameraRepository.savedTotals`（`saved_total_files` / `saved_total_bytes`），每次文件成功写入 MediaStore 后累加 |
+
+## 代码结构
+
+```
+app/src/main/java/com/tether/d7100/
+├── ptp/           PTP 协议栈（容器编解码、USB 批量传输、会话/属性/GetObject 流式读取、尼康厂商指令）
+├── camera/        CameraRepository（状态、传输与统计）、Models、LensCatalog、MediaSaver、DemoVideo（演示片段编码）等
+├── ui/            AppRoot（3 Tab）、CameraScreen、Camera3D（GLES 渲染 + 手势 + 动画）、LibraryScreen、ViewerScreen、
+│                  TransfersScreen、ConnectScreen、Components、Theme
+├── util/          Fmt、RawPreview（NEF 内嵌 JPEG 提取）、ExifLite（EXIF 解析 + 演示写入）
+└── assets/models/ body.tmesh、bodycap.tmesh、lens50.tmesh、lens18.tmesh、
+                   decals.png、decals_body.tmesh、decals_bodycap.tmesh、decals_lens50.tmesh、decals_lens18.tmesh
+```
+
+## 验证
+
+- 41 项 JVM 单元测试通过（`PtpParsingTest` 9 + `LensCatalogTest` 5 + `GroupObjectsTest` 3 + `ExifLiteTest` 6 + `PhotoFilterTest` 12 + `LiveViewFramesTest` 6；`ExifLiteTest` 6：闪光位域解码/编码回环/JPEG 注入后解析/APP1 位于其他段之后/大端 TIFF/截断与损坏数据不抛异常；`PhotoFilterTest`：颜色矩阵恒等/单色/鲜艳/暖调/亮度/对比度、isIdentity、Exif 拷贝回环、新预设 id 唯一/暖黑白人像偏暖/青胶片偏冷/电影扩大反差；`LiveViewFramesTest`：不同头部长度取帧/去尾部 NUL/跳过假 SOI/裁 EOI 后垃圾/拒绝损坏截断与超大负载），Android Lint 0 error，debug / release 构建成功；release 在模拟器启动 0 崩溃。
+- 闪光灯实测截图：首页闪光灯卡片（`201-flash-cards.png`）、详情页拍摄信息含「已闪光 · 强制闪光 · 回光已检测」（`202-flash-detail.png`）、下一张「未闪光 · 强制关闭」（`203-flash-detail2.png`）、视频无 EXIF 时的原样（`204-video-info.png`）；紧凑面板只露 4 行 + 底部渐变与「上滑查看更多」（`205-sheet-compact.png`）、列表内上滑滚动（`206-sheet-scrolled.png`）、滚到底提示消失（`207-sheet-bottom.png`）。
+- 实时取景与滤镜增强实测截图（MuMu 演示模式）：首页实时取景入口卡（`214-home-live-entry.png`）、实时取景页（`215-liveview.png`）、对焦中（`216-liveview-focusing.png`）与「已合焦（演示）」（`217-liveview-focused.png`）、拍完自动恢复取景并显示「已拍摄 DSC_4901.JPG」（`222-liveview-shot.png`）；滤镜面板新预设/质量三档（`218-filter-panel.png`）、长按对比原图（`219-filter-compare.png`，含「原图」角标）、「沿用上一张」（`220-filter-copy-prev.png`）、选小体积 76 导出并提示「已保存到相册：DSC_4831_sepia.jpg」（`221-filter-export.png`）。
+- 实时取景协议依据：尼康 `0x9201 StartLiveView / 0x9203 GetLiveViewImg / 0x9202 EndLiveView`、`0x90C1 AfDrive / 0x90C2 ChangeCameraMode / 0x90C8 DeviceReady`、属性 `0xD1A4 LiveViewProhibitCondition`，响应 `0xA001/0xA002/0xA003/0xA004/0xA00B`（libgphoto2 ptp.h 与开源 Nikon 驱动的通行用法）；**真机 D7100 尚未验证**。
+- 真机连接排障：19:31 OpenSession 读超时→重试写超时；19:39 加 `setInterface` 后首条写也超时（已删除 `SET_INTERFACE`）；随后发现 OpenSession 用了 txId=1（尼康要求 0）已修正（`PtpSession.openSession/recover` 固定 txId=0，日志新增「连接流程 v6」标记便于确认版本）。相机被异常会话/`SET_INTERFACE` 卡住时必须先拔插 USB 或相机开关机。待真机复测。
+- 刷新实测截图：弹性下拉中途网格整体下移 + 进度环淡入（`211-elastic-pull.png`）、拉过阈值进度环填满（`212-elastic-over.png`）、松手后加载圈旋转并保持下移（`213-elastic-refreshing.png`）、结束后弹簧复位；短拉未过阈值会回弹且不触发；正常滚动/点击缩略图不受影响。演示模式 `launchCatalog` 会模拟 900ms 的 Loading 以便验证刷新态。
+- MuMu 模拟器实测截图（`shots/`）：提亮聚光后的暗色主卡（`190-crop.jpg`）、光圈环拍摄参数卡（`195-crop.jpg`）、50mm f/1.8 与无镜头状态下的仪表盘（`196-crop.jpg`、`197-crop.jpg`）；此前的图库分页/视频播放（`161-library.png`、`162-video-playing.png`、`164-video-info.png`、`171-video-playing-bar.jpg`）等截图仍保留在 `shots/`。
+- **仍待真机验证**：真实 D7100 的 USB 枚举、PTP 时序、镜头参数上报（快门功能已从 UI 移除）。如果连不上，请把连接页「诊断日志」截图发给开发者。

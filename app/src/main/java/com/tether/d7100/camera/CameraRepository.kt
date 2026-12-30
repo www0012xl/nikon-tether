@@ -1,0 +1,2251 @@
+package com.tether.d7100.camera
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Shader
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.ContextCompat
+import com.tether.d7100.BuildConfig
+import com.tether.d7100.ptp.Ptp
+import com.tether.d7100.ptp.PtpDeviceInfo
+import com.tether.d7100.ptp.PtpException
+import com.tether.d7100.ptp.PtpIoException
+import com.tether.d7100.ptp.PtpPacket
+import com.tether.d7100.ptp.PtpPropDesc
+import com.tether.d7100.ptp.PtpReader
+import com.tether.d7100.ptp.PtpSession
+import com.tether.d7100.ptp.PtpStorageInfo
+import com.tether.d7100.ptp.PtpUsbTransport
+import com.tether.d7100.util.ExifLite
+import com.tether.d7100.util.FilterSpec
+import com.tether.d7100.util.Fmt
+import com.tether.d7100.util.LiveViewFrames
+import com.tether.d7100.util.PhotoFilters
+import com.tether.d7100.util.RawPreview
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.cos
+import kotlin.math.sin
+
+private class TransferAbortedException : Exception("aborted")
+
+/**
+ * Single owner of the USB / PTP session. All UI state is exposed as [StateFlow]s.
+ */
+class CameraRepository(context: Context) {
+
+    private val appContext: Context = context.applicationContext
+    private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val prefs = appContext.getSharedPreferences("tether", Context.MODE_PRIVATE)
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // ------------------------------------------------------------------ observable state
+
+    private val _device = MutableStateFlow<UsbDevice?>(null)
+    val device: StateFlow<UsbDevice?> = _device
+
+    private val _hasPermission = MutableStateFlow(false)
+    val hasPermission: StateFlow<Boolean> = _hasPermission
+
+    private val _connection = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
+    val connection: StateFlow<ConnectionState> = _connection
+
+    private val _lens = MutableStateFlow(LensState())
+    val lens: StateFlow<LensState> = _lens
+
+    private val _objects = MutableStateFlow<List<CameraObject>>(emptyList())
+    val objects: StateFlow<List<CameraObject>> = _objects
+
+    private val _catalog = MutableStateFlow<CatalogState>(CatalogState.Idle)
+    val catalog: StateFlow<CatalogState> = _catalog
+
+    private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
+    val transfers: StateFlow<List<TransferItem>> = _transfers
+
+    private val _capture = MutableStateFlow<CaptureState>(CaptureState.Idle)
+    val capture: StateFlow<CaptureState> = _capture
+
+    private val _autoSave = MutableStateFlow(prefs.getBoolean("auto_save", true))
+    val autoSave: StateFlow<Boolean> = _autoSave
+
+    /** Format used as the primary row in the batch-save sheet; remembered across sessions. */
+    private val _saveMode = MutableStateFlow(SaveMode.fromKey(prefs.getString(KEY_SAVE_MODE, null)))
+    val saveMode: StateFlow<SaveMode> = _saveMode
+
+    fun setSaveMode(mode: SaveMode) {
+        _saveMode.value = mode
+        prefs.edit().putString(KEY_SAVE_MODE, mode.name).apply()
+    }
+
+    /** Lifetime count / size of files successfully saved into the phone gallery. */
+    private val _savedTotals = MutableStateFlow(
+        SavedTotals(prefs.getInt(KEY_SAVED_FILES, 0), prefs.getLong(KEY_SAVED_BYTES, 0L))
+    )
+    val savedTotals: StateFlow<SavedTotals> = _savedTotals
+
+    private fun recordSaved(bytes: Long) {
+        val cur = _savedTotals.value
+        val next = SavedTotals(cur.files + 1, cur.bytes + bytes.coerceAtLeast(0L))
+        _savedTotals.value = next
+        prefs.edit().putInt(KEY_SAVED_FILES, next.files).putLong(KEY_SAVED_BYTES, next.bytes).apply()
+    }
+
+    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    val logs: StateFlow<List<String>> = _logs
+
+    private val _storage = MutableStateFlow<PtpStorageInfo?>(null)
+    val storage: StateFlow<PtpStorageInfo?> = _storage
+
+    private val _deviceInfo = MutableStateFlow<PtpDeviceInfo?>(null)
+    val deviceInfo: StateFlow<PtpDeviceInfo?> = _deviceInfo
+
+    // ------------------------------------------------------------------ internals
+
+    @Volatile private var transport: PtpUsbTransport? = null
+    @Volatile private var session: PtpSession? = null
+    @Volatile private var storageId: Int = 0
+    @Volatile private var propDescriptorsLoaded = false
+    @Volatile private var manualDisconnect = false
+    /** elapsedRealtime of the latest USB attach (used to let the camera settle before the first command). */
+    @Volatile private var deviceSeenAt = 0L
+    @Volatile private var transferRunning = false
+    @Volatile private var previewRunning = false
+    @Volatile private var captureBusy = false
+    @Volatile private var cancelCurrent = false
+    @Volatile private var demoMode = false
+    private var demoHandleSeq = 500
+    private var demoLensIndex = 0
+
+    // mounted-lens tracking (inferred from live focal length / aperture)
+    @Volatile private var lensSpec: LensSpec? = null
+    @Volatile private var lensGen = 0
+    private var lensViolations = 0
+    private var lensObsMin = Double.MAX_VALUE
+    private var lensObsMax = 0.0
+
+    private val heavyIo: Boolean get() = transferRunning || previewRunning
+    private val propTypes = ConcurrentHashMap<Int, Int>()
+    private val connectMutex = Mutex()
+
+    private val transferLock = Any()
+    private val logLock = Any()
+    private val transferSignal = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile private var pendingPermission: CompletableDeferred<Boolean>? = null
+    private var receiversRegistered = false
+
+    // ------------------------------------------------------------------ USB plumbing
+
+    private fun registerReceivers() {
+        if (receiversRegistered) return
+        receiversRegistered = true
+        val attachFilter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        ContextCompat.registerReceiver(appContext, object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                refreshDevice()
+            }
+        }, attachFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        val permFilter = IntentFilter(ACTION_USB_PERMISSION)
+        ContextCompat.registerReceiver(appContext, object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                val d = _device.value ?: findCamera()
+                val granted = d != null && usbManager.hasPermission(d)
+                _hasPermission.value = granted
+                pendingPermission?.complete(granted)
+            }
+        }, permFilter, ContextCompat.RECEIVER_EXPORTED)
+    }
+
+    private fun findCamera(): UsbDevice? {
+        val list = usbManager.deviceList.values
+        return list.firstOrNull { it.vendorId == Ptp.NIKON_VENDOR_ID }
+            ?: list.firstOrNull { d ->
+                (0 until d.interfaceCount).any {
+                    runCatching { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE }.getOrDefault(false)
+                }
+            }
+    }
+
+    /** Safe to call from any thread: device probing and teardown happen on the IO dispatcher. */
+    fun refreshDevice() {
+        appScope.launch { refreshDeviceInternal() }
+    }
+
+    private fun refreshDeviceInternal() {
+        if (demoMode) return
+        val d = findCamera()
+        val prev = _device.value
+        if (d == null) {
+            if (prev != null || session != null || _connection.value !is ConnectionState.Disconnected) {
+                handleLost("相机已断开连接")
+            }
+            _device.value = null
+            _hasPermission.value = false
+            deviceSeenAt = 0L
+            return
+        }
+        if (prev != null && prev.deviceId != d.deviceId) {
+            handleLost("检测到新的 USB 设备")
+        }
+        if (prev == null || prev.deviceId != d.deviceId) {
+            log("检测到 USB 设备 VID=%04X PID=%04X".format(d.vendorId, d.productId))
+            deviceSeenAt = SystemClock.elapsedRealtime()
+        }
+        _device.value = d
+        _hasPermission.value = usbManager.hasPermission(d)
+        autoConnectIfPossible(d)
+    }
+
+    private fun autoConnectIfPossible(d: UsbDevice) {
+        if (manualDisconnect) return
+        val c = _connection.value
+        if (c is ConnectionState.Connected || c is ConnectionState.Connecting || c is ConnectionState.Failed) return
+        if (usbManager.hasPermission(d)) {
+            appScope.launch { connectInternal(d, silent = true) }
+        }
+    }
+
+    /** Called from the UI "连接相机" button. */
+    fun connect() {
+        manualDisconnect = false
+        val d = _device.value ?: findCamera()
+        if (d == null) {
+            refreshDevice()
+            return
+        }
+        _device.value = d
+        appScope.launch { connectInternal(d, silent = false) }
+    }
+
+    fun disconnect() {
+        manualDisconnect = true
+        demoMode = false
+        stopLiveView()
+        appScope.launch {
+            cleanupPtp()
+            _connection.value = ConnectionState.Disconnected
+            _lens.value = LensState()
+            resetLensTracking()
+            _objects.value = emptyList()
+            _catalog.value = CatalogState.Idle
+            _capture.value = CaptureState.Idle
+            _storage.value = null
+            _deviceInfo.value = null
+            _cameraSettings.value = emptyList()
+            settingDescs.clear()
+            thumbPending.values.forEach { it.complete(null) }
+            failActiveTransfers("已断开连接")
+            log("已断开 PTP 会话")
+        }
+    }
+
+    private fun handleLost(reason: String) {
+        log(reason)
+        stopLiveView()
+        cleanupPtp()
+        _connection.value = ConnectionState.Disconnected
+        _lens.value = LensState()
+        resetLensTracking()
+        _objects.value = emptyList()
+        _catalog.value = CatalogState.Idle
+        _capture.value = CaptureState.Idle
+        _storage.value = null
+        _deviceInfo.value = null
+        _cameraSettings.value = emptyList()
+        settingDescs.clear()
+        manualDisconnect = false
+        thumbPending.values.forEach { it.complete(null) }
+        failActiveTransfers(reason)
+    }
+
+    private suspend fun requestPermission(d: UsbDevice): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        pendingPermission = deferred
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+        val pi = PendingIntent.getBroadcast(
+            appContext, 0,
+            Intent(ACTION_USB_PERMISSION).setPackage(appContext.packageName),
+            flags
+        )
+        usbManager.requestPermission(d, pi)
+        val ok = withTimeoutOrNull(90_000) { deferred.await() } ?: false
+        pendingPermission = null
+        return ok || usbManager.hasPermission(d)
+    }
+
+    private suspend fun connectInternal(d: UsbDevice, silent: Boolean) {
+        connectMutex.withLock {
+            val c = _connection.value
+            if (c is ConnectionState.Connected || c is ConnectionState.Connecting) return
+            if (silent && c is ConnectionState.Failed) return
+
+            _connection.value = ConnectionState.Connecting("正在请求 USB 访问权限…")
+            if (!usbManager.hasPermission(d)) {
+                val granted = requestPermission(d)
+                _hasPermission.value = usbManager.hasPermission(d)
+                if (!granted) {
+                    _connection.value = ConnectionState.Failed("未获得 USB 访问权限，请重新连接并允许访问")
+                    return
+                }
+            }
+            // A camera needs a moment after enumeration before it answers PTP: give it at least
+            // 1.5 s since attach so the very first command is not written while the camera NAKs.
+            val seen = deviceSeenAt
+            if (seen > 0L) {
+                val remain = 1500L - (SystemClock.elapsedRealtime() - seen)
+                if (remain > 0) {
+                    log("等待相机 USB 初始化（${remain} ms）…")
+                    delay(remain)
+                }
+            }
+            _connection.value = ConnectionState.Connecting("正在建立 PTP 会话…")
+            try {
+                val connected = withContext(Dispatchers.IO) { openPtp(d) }
+                _connection.value = connected
+                log("连接成功：${connected.model}")
+                launchCatalog()
+            } catch (e: Throwable) {
+                log("连接失败：${e.message}")
+                cleanupPtp()
+                _connection.value = ConnectionState.Failed(e.message ?: "连接失败")
+            }
+        }
+    }
+
+    /**
+     * Opens the PTP session. The first attempt is kept minimal on purpose: openDevice ->
+     * claimInterface -> write -> read with nothing in between (a SET_INTERFACE here makes real
+     * Nikon bodies stop answering on PTP). If that fails, up to two more attempts reuse a fresh
+     * transport in recovery mode: the camera may still hold an unread response from the aborted
+     * transaction (it then NAKs every new write), so endpoint halt is cleared and stale IN data is
+     * swallowed first. The third attempt also tries GetDeviceInfo before OpenSession for bodies
+     * that only answer outside a session. Every step and its duration is logged.
+     */
+    private fun openPtp(d: UsbDevice): ConnectionState.Connected {
+        log("连接流程 v8：OpenSession txId=0；IN 读取 16KB 大缓冲+残留缓存，立即失败自动清 halt 重试")
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            val t = PtpUsbTransport(usbManager, d)
+            val t0 = SystemClock.elapsedRealtime()
+            var s: PtpSession? = null
+            try {
+                t.open(recover = attempt > 1)
+                log("USB 已打开（第 $attempt/3 次${if (attempt > 1) "，已清端点堵塞/残留数据" else ""}）：${t.summary}")
+                s = PtpSession(t)
+                if (attempt == 3) {
+                    // bodies that only answer GetDeviceInfo before a session exists
+                    val pre = s.getDeviceInfo()
+                    log("会话前 GetDeviceInfo：${pre.manufacturer} ${pre.model} 固件 ${pre.deviceVersion}")
+                    s.openSession()
+                } else {
+                    s.openSession()
+                }
+                val info = s.getDeviceInfo()
+                log("相机：${info.manufacturer} ${info.model} 固件 ${info.deviceVersion} 序列号 ${info.serialNumber.ifBlank { "-" }}")
+                log("PTP 操作数 ${info.operations.size}，设备属性数 ${info.properties.size}")
+                val ids = s.getStorageIds()
+                storageId = ids.firstOrNull() ?: 0
+                _storage.value = if (storageId != 0) runCatching { s.getStorageInfo(storageId) }.getOrNull() else null
+                _deviceInfo.value = info
+                transport = t
+                session = s
+                propTypes.clear()
+                propDescriptorsLoaded = false
+                resetLensTracking()
+                mountCachedLensOnConnect()
+                _objects.value = emptyList()
+                _catalog.value = CatalogState.Idle
+                thumbMemory.evictAll()
+                quickMemory.evictAll()
+                fullMemory.evictAll()
+                thumbFailed.clear()
+                loadPropDescriptors(s)
+                appScope.launch { loadCameraSettingsInternal() }
+                return ConnectionState.Connected(
+                    model = info.model.ifBlank { "Nikon D7100" },
+                    manufacturer = info.manufacturer,
+                    serial = info.serialNumber
+                )
+            } catch (e: Throwable) {
+                lastError = e
+                log("连接尝试 $attempt/3 失败（${SystemClock.elapsedRealtime() - t0} ms）：${e.message}")
+                // only close a session that actually opened; otherwise skip straight to recovery
+                if (s?.sessionOpen == true) runCatching { s.closeSession() }
+                cleanupAttempt(t)
+                if (attempt < 3) {
+                    log("清除端点堵塞并重新打开 USB 后重试…")
+                    Thread.sleep(350L * attempt)
+                }
+            }
+        }
+        throw lastError ?: PtpIoException("连接失败")
+    }
+
+    /** Tears down a failed transport and swallows a late response so the next attempt can write. */
+    private fun cleanupAttempt(t: PtpUsbTransport) {
+        runCatching { t.resetEndpoints() }
+        runCatching { t.drainInput(120) }
+        runCatching { t.close() }
+    }
+
+    private fun cleanupPtp() {
+        val s = session
+        val t = transport
+        session = null
+        transport = null
+        runCatching { s?.closeSession() }
+        runCatching { t?.close() }
+        propTypes.clear()
+        propDescriptorsLoaded = false
+    }
+
+    // ------------------------------------------------------------------ lens / live parameters
+
+    private fun loadPropDescriptors(s: PtpSession) {
+        for (code in LENS_PROPS) {
+            val desc = runCatching { s.getDevicePropDesc(code) }.getOrNull() ?: continue
+            propTypes[code] = desc.dataType
+            log("属性 0x%04X 可用，类型 0x%04X，当前值 ${desc.currentValue}".format(code, desc.dataType))
+        }
+        propDescriptorsLoaded = true
+        _lens.value = _lens.value.copy(supportedProps = propTypes.keys.toSet())
+    }
+
+    private suspend fun lensPollLoop() {
+        while (true) {
+            delay(700)
+            val s = session ?: continue
+            if (_connection.value !is ConnectionState.Connected) continue
+            if (!propDescriptorsLoaded) continue
+            if (propTypes.isEmpty()) continue
+            if (heavyIo || captureBusy) continue
+            try {
+                _lens.value = applyLensTracking(pollLens(s))
+            } catch (e: Exception) {
+                // A single failure is normal while the camera is busy writing a file; only log.
+                log("读取相机状态失败：${e.message}")
+                val d = _device.value
+                if (d != null && usbManager.deviceList.values.none { it.deviceId == d.deviceId }) {
+                    refreshDevice()
+                }
+            }
+        }
+    }
+
+    private fun pollLens(s: PtpSession): LensState {
+        var st = _lens.value
+        for ((code, type) in propTypes) {
+            val v = runCatching { s.getDevicePropValue(code, type) }.getOrNull() ?: continue
+            val num = v as? Number
+            st = when (code) {
+                Ptp.PROP_FOCAL_LENGTH -> st.copy(focalLengthMm = num?.toDouble())
+                Ptp.PROP_FNUMBER -> st.copy(fNumber = num?.toDouble()?.div(100.0))
+                Ptp.PROP_EXPOSURE_TIME -> st.copy(exposureTimeSec = num?.toDouble()?.div(10000.0))
+                Ptp.PROP_EXPOSURE_INDEX -> st.copy(iso = num?.toInt())
+                Ptp.PROP_EXPOSURE_BIAS -> st.copy(exposureBiasEv = num?.toDouble()?.div(1000.0))
+                Ptp.PROP_EXPOSURE_PROGRAM -> st.copy(exposureProgram = num?.toInt())
+                Ptp.PROP_BATTERY_LEVEL -> st.copy(battery = num?.toInt())
+                Ptp.PROP_FLASH_MODE -> st.copy(flashMode = num?.toInt())
+                else -> st
+            }
+        }
+        return st
+    }
+
+    // ------------------------------------------------------------------ camera settings (PTP properties)
+
+    private val _cameraSettings = MutableStateFlow<List<CameraSetting>>(emptyList())
+    val cameraSettings: StateFlow<List<CameraSetting>> = _cameraSettings
+
+    private val settingDescs = ConcurrentHashMap<Int, PtpPropDesc>()
+    private var demoSettings: List<CameraSetting> = emptyList()
+
+    /** Reads the standard PTP body settings the camera advertises, including allowed values. */
+    private fun loadCameraSettingsInternal() {
+        if (demoMode) {
+            _cameraSettings.value = demoSettings
+            return
+        }
+        val s = session ?: return
+        if (_connection.value !is ConnectionState.Connected) return
+        val supported = _deviceInfo.value?.properties ?: emptySet()
+        settingDescs.clear()
+        val out = ArrayList<CameraSetting>()
+        for (def in SETTING_DEFS) {
+            if (supported.isNotEmpty() && def.code !in supported) continue
+            val desc = runCatching { s.getDevicePropDesc(def.code) }.getOrNull() ?: continue
+            if (desc.dataType == 0) continue
+            settingDescs[def.code] = desc
+            out.add(desc.toSetting(def))
+        }
+        _cameraSettings.value = out
+        log("机身设置：读取到 ${out.size} 项")
+    }
+
+    fun refreshCameraSettings() {
+        appScope.launch {
+            if (heavyIo) waitForHeavyIo()
+            loadCameraSettingsInternal()
+        }
+    }
+
+    /**
+     * Writes one enumerated setting (SetDevicePropValue) and re-reads it to confirm. Failures are
+     * translated into short human messages; raw PTP response names never reach the UI verbatim
+     * except through [Ptp.responseName]'s Chinese mapping.
+     */
+    suspend fun applyCameraSetting(code: Int, newValue: Any?): Result<String> = withContext(Dispatchers.IO) {
+        val def = SETTING_DEFS.firstOrNull { it.code == code }
+            ?: return@withContext Result.failure(Exception("未知设置"))
+        if (demoMode) {
+            val optLabel = demoSettings.firstOrNull { it.code == code }
+                ?.options?.firstOrNull { it.value == newValue }?.label
+                ?: formatSettingValue(def.format, newValue)
+            demoSettings = demoSettings.map { st ->
+                if (st.code != code) st else st.copy(
+                    valueText = optLabel,
+                    rawValue = newValue,
+                    options = st.options.map { it.copy(selected = it.value == newValue) }
+                )
+            }
+            applyDemoSettingToLens(code, newValue)
+            _cameraSettings.value = demoSettings
+            return@withContext Result.success(optLabel)
+        }
+        val desc = settingDescs[code] ?: return@withContext Result.failure(Exception("尚未读取到该设置"))
+        if (!desc.writable) return@withContext Result.failure(Exception("机身把该项标为只读"))
+        val s = session ?: return@withContext Result.failure(Exception("相机未连接"))
+        try {
+            val r = s.setDevicePropValue(code, desc.dataType, newValue)
+            if (r.code != Ptp.RC_OK) {
+                log("设置 ${def.label} 失败：${Ptp.responseName(r.code)}")
+                val msg = when (r.code) {
+                    Ptp.RC_ACCESS_DENIED -> "机身拒绝修改（当前拍摄模式或机身开关不允许）"
+                    Ptp.RC_DEVICE_BUSY -> "相机忙，请稍后再试"
+                    else -> "机身未接受：${Ptp.responseName(r.code)}"
+                }
+                return@withContext Result.failure(Exception(msg))
+            }
+            val fresh = runCatching { s.getDevicePropDesc(code) }.getOrNull()
+            if (fresh != null && fresh.dataType != 0) {
+                settingDescs[code] = fresh
+                val updated = fresh.toSetting(def)
+                _cameraSettings.value = _cameraSettings.value.map { if (it.code == code) updated else it }
+                log("已设置 ${def.label} → ${updated.valueText}")
+                return@withContext Result.success(updated.valueText)
+            }
+            val txt = formatSettingValue(def.format, newValue)
+            log("已设置 ${def.label} → $txt")
+            Result.success(txt)
+        } catch (e: Exception) {
+            log("设置 ${def.label} 异常：${e.message}")
+            Result.failure(Exception("写入失败：${e.message}"))
+        }
+    }
+
+    private fun applyDemoSettingToLens(code: Int, newValue: Any?) {
+        val n = (newValue as? Number)?.toInt() ?: return
+        val cur = _lens.value
+        _lens.value = when (code) {
+            Ptp.PROP_FNUMBER -> cur.copy(fNumber = n / 100.0)
+            Ptp.PROP_EXPOSURE_TIME -> cur.copy(exposureTimeSec = n / 10000.0)
+            Ptp.PROP_EXPOSURE_INDEX -> cur.copy(iso = n)
+            Ptp.PROP_EXPOSURE_BIAS -> cur.copy(exposureBiasEv = n / 1000.0)
+            Ptp.PROP_EXPOSURE_PROGRAM -> cur.copy(exposureProgram = n)
+            else -> cur
+        }
+    }
+
+    private fun buildDemoSettings(): List<CameraSetting> {
+        fun mk(code: Int, label: String, format: SettingFormat, values: List<Int>, cur: Int): CameraSetting =
+            CameraSetting(
+                code = code,
+                label = label,
+                valueText = formatSettingValue(format, cur),
+                rawValue = cur,
+                options = values.map { SettingOption(it, formatSettingValue(format, it), it == cur) },
+                editable = true
+            )
+        val bias = 0
+        return listOf(
+            mk(Ptp.PROP_FNUMBER, "光圈", SettingFormat.APERTURE, listOf(350, 400, 450, 500, 560, 800), 450),
+            mk(Ptp.PROP_EXPOSURE_TIME, "快门", SettingFormat.SHUTTER, listOf(10, 20, 40, 80, 167, 333, 1000), 40),
+            mk(Ptp.PROP_EXPOSURE_INDEX, "ISO", SettingFormat.ISO, listOf(100, 200, 400, 800, 1600, 3200), 400),
+            mk(Ptp.PROP_EXPOSURE_PROGRAM, "曝光模式", SettingFormat.PROGRAM, listOf(1, 2, 3, 4), 3),
+            mk(Ptp.PROP_METERING_MODE, "测光模式", SettingFormat.METERING, listOf(0x0001, 0x0002, 0x0003, 0x0004), 0x0002),
+            mk(Ptp.PROP_FOCUS_MODE, "对焦模式", SettingFormat.FOCUS_MODE, listOf(0x0001, 0x0002), 0x0002),
+            CameraSetting(
+                code = Ptp.PROP_EXPOSURE_BIAS,
+                label = "曝光补偿",
+                valueText = formatSettingValue(SettingFormat.BIAS, bias),
+                rawValue = bias,
+                options = emptyList(),
+                editable = false
+            )
+        )
+    }
+
+    // ------------------------------------------------------------------ lens identity tracking
+
+    private fun resetLensTracking() {
+        lensSpec = null
+        lensGen = 0
+        lensViolations = 0
+        lensObsMin = Double.MAX_VALUE
+        lensObsMax = 0.0
+    }
+
+    /**
+     * After connecting, the lens confirmed in the previous session is mounted on screen first.
+     * The lens change happens while the camera is powered off, so this gives the 3D stage a
+     * "last known lens" to start from; the first valid focal/aperture report then either keeps
+     * it or triggers the swap animation.
+     */
+    private fun mountCachedLensOnConnect() {
+        val cached = LensCatalog.byId(prefs.getString(KEY_LAST_LENS, null))
+        lensSpec = cached
+        lensGen = 1
+        _lens.value = LensState(lensSpec = cached, lensGeneration = lensGen)
+    }
+
+    private fun saveLastLens(spec: LensSpec?) {
+        if (spec == null || spec.id == "generic") return
+        prefs.edit().putString(KEY_LAST_LENS, spec.id).apply()
+    }
+
+    /**
+     * Feeds live focal length / aperture into the lens inference:
+     *  - no lens known yet -> identify (slide-in animation, generation bump)
+     *  - values impossible for the mounted lens -> lens changed -> identify the new one and bump
+     *    the generation so the UI plays the 3D detach / attach animation
+     *  - ambiguous values (e.g. 50 mm f/5.6 fits both lenses) -> keep the current lens
+     */
+    private fun applyLensTracking(st: LensState): LensState {
+        val focal = st.focalLengthMm
+        val ap = st.fNumber
+        val cur = lensSpec
+        if (focal == null || ap == null) {
+            return st.copy(lensSpec = cur, lensGeneration = lensGen)
+        }
+        if (cur == null) {
+            // nothing known yet: only attach a lens when the observation matches a modelled one,
+            // otherwise stay a bare body
+            val found = LensCatalog.identify(focal, ap)
+                ?: return st.copy(lensSpec = null, lensGeneration = lensGen)
+            lensSpec = found
+            lensGen += 1
+            lensViolations = 0
+            lensObsMin = focal
+            lensObsMax = focal
+            saveLastLens(found)
+            log("识别镜头：${found.name}（${focal}mm f/${ap}）")
+            return st.copy(lensSpec = found, lensGeneration = lensGen)
+        }
+        if (LensCatalog.plausible(cur, focal, ap)) {
+            lensViolations = 0
+            if (focal < lensObsMin) lensObsMin = focal
+            if (focal > lensObsMax) lensObsMax = focal
+            return st.copy(lensSpec = cur, lensGeneration = lensGen)
+        }
+        lensViolations += 1
+        if (lensViolations < 2) {
+            // ignore a single odd reading (camera mid-write / mode switch)
+            return st.copy(lensSpec = cur, lensGeneration = lensGen)
+        }
+        lensViolations = 0
+        val found = LensCatalog.identify(focal, ap)
+        if (found == null) {
+            // cannot tell which lens this is -> detach and show the bare body
+            if (lensSpec != null) {
+                lensSpec = null
+                lensGen += 1
+                log("镜头无法识别，仅显示机身（${focal}mm f/${ap}）")
+            }
+            return st.copy(lensSpec = null, lensGeneration = lensGen)
+        }
+        if (found.id == cur.id) {
+            return st.copy(lensSpec = cur, lensGeneration = lensGen)
+        }
+        lensSpec = found
+        lensGen += 1
+        lensObsMin = focal
+        lensObsMax = focal
+        saveLastLens(found)
+        log("检测到镜头已更换：${cur.name} → ${found.name}（${focal}mm f/${ap}）")
+        return st.copy(lensSpec = found, lensGeneration = lensGen)
+    }
+
+    // ------------------------------------------------------------------ catalog
+
+    private var catalogJob: Job? = null
+
+    fun refreshCatalog() {
+        launchCatalog()
+    }
+
+    private fun launchCatalog() {
+        if (catalogJob?.isActive == true) return
+        catalogJob = appScope.launch {
+            if (demoMode) {
+                // simulated re-read so pull-to-refresh shows its loading state on emulators
+                _catalog.value = CatalogState.Loading(0, _objects.value.size)
+                delay(900)
+                _catalog.value = CatalogState.Loaded(_objects.value.size)
+                log("演示：目录刷新完成，共 ${_objects.value.size} 个文件")
+                return@launch
+            }
+            val s = session ?: return@launch
+            if (_connection.value !is ConnectionState.Connected) return@launch
+            _catalog.value = CatalogState.Loading(0, 0)
+            try {
+                waitForHeavyIo()
+                if (session !== s) return@launch
+                val handles = s.getObjectHandles(storageId)
+                _catalog.value = CatalogState.Loading(0, handles.size)
+                // Newest first: handles grow with capture order, so walking them downward lets the
+                // grid fill from the top immediately and keeps already-shown items in place while
+                // the scan continues (previously everything appeared only after the last handle).
+                val ordered = handles.sortedDescending()
+                val out = ArrayList<CameraObject>(ordered.size)
+                var done = 0
+                var lastPublish = 0L
+                for (h in ordered) {
+                    if (heavyIo) {
+                        waitForHeavyIo()
+                        if (session !== s || _connection.value !is ConnectionState.Connected) return@launch
+                    }
+                    try {
+                        val oi = s.getObjectInfo(h)
+                        oi.toCameraObject()?.let { out.add(it) }
+                    } catch (_: PtpException) {
+                        // object disappeared or is unreadable: skip it
+                    }
+                    done++
+                    val now = SystemClock.elapsedRealtime()
+                    if (done == ordered.size || done % 6 == 0 || now - lastPublish > 200) {
+                        lastPublish = now
+                        _objects.value = out.toList()
+                        _catalog.value = CatalogState.Loading(done, ordered.size)
+                    }
+                }
+                out.sortByDescending { it.handle }
+                _objects.value = out
+                _catalog.value = CatalogState.Loaded(out.size)
+                log("目录读取完成，共 ${out.size} 个文件")
+                runCatching { _storage.value = s.getStorageInfo(storageId) }
+            } catch (e: Exception) {
+                log("读取目录失败：${e.message}")
+                if (_connection.value is ConnectionState.Connected) {
+                    _catalog.value = CatalogState.Error(e.message ?: "读取目录失败")
+                }
+            }
+        }
+    }
+
+    private suspend fun waitForHeavyIo() {
+        while (heavyIo) delay(200)
+    }
+
+    // ------------------------------------------------------------------ thumbnails
+
+    private data class ThumbReq(val handle: Int, val deferred: CompletableDeferred<ImageBitmap?>)
+
+    private val thumbChannel = Channel<ThumbReq>(Channel.UNLIMITED)
+    private val thumbPending = ConcurrentHashMap<Int, CompletableDeferred<ImageBitmap?>>()
+    private val thumbFailed: MutableSet<Int> = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
+    private val thumbDir = File(appContext.cacheDir, "thumbs")
+    private val thumbMemory = object : LruCache<Int, ImageBitmap>(THUMB_CACHE_BYTES) {
+        override fun sizeOf(key: Int, value: ImageBitmap): Int = value.width * value.height * 4
+    }
+
+    private fun cacheThumb(handle: Int, bmp: Bitmap): ImageBitmap {
+        val ib = bmp.asImageBitmap()
+        thumbMemory.put(handle, ib)
+        return ib
+    }
+
+    suspend fun loadThumb(handle: Int): ImageBitmap? {
+        thumbMemory.get(handle)?.let { return it }
+        if (thumbFailed.contains(handle)) return null
+        val disk = File(thumbDir, "$handle.jpg")
+        if (disk.exists() && disk.length() > 0) {
+            val bmp = withContext(Dispatchers.IO) {
+                val b = runCatching { decodeSampled(disk.readBytes(), 600) }.getOrNull()
+                if (b == null) runCatching { disk.delete() }
+                b
+            }
+            if (bmp != null) return cacheThumb(handle, bmp)
+        }
+        val deferred = thumbPending.computeIfAbsent(handle) {
+            val d = CompletableDeferred<ImageBitmap?>()
+            thumbChannel.trySend(ThumbReq(handle, d))
+            d
+        }
+        return withTimeoutOrNull(30_000) { deferred.await() } ?: null
+    }
+
+    private suspend fun thumbWorker() {
+        for (req in thumbChannel) {
+            val d = req.deferred
+            try {
+                val mem = thumbMemory.get(req.handle)
+                if (mem != null) {
+                    d.complete(mem)
+                    continue
+                }
+                waitForHeavyIo()
+                val s = session
+                if (s == null || _connection.value !is ConnectionState.Connected) {
+                    d.complete(null)
+                    continue
+                }
+                val bytes = runCatching { s.getThumb(req.handle) }.getOrNull()
+                if (bytes == null || bytes.isEmpty()) {
+                    thumbFailed.add(req.handle)
+                    d.complete(null)
+                    continue
+                }
+                val bmp = decodeSampled(bytes, 600)
+                if (bmp == null) {
+                    thumbFailed.add(req.handle)
+                    d.complete(null)
+                    continue
+                }
+                runCatching {
+                    thumbDir.mkdirs()
+                    disk(thumbDir, "${req.handle}.jpg").writeBytes(bytes)
+                }
+                d.complete(cacheThumb(req.handle, bmp))
+            } catch (e: Exception) {
+                log("缩略图失败 #${req.handle}: ${e.message}")
+                d.complete(null)
+            } finally {
+                thumbPending.remove(req.handle, d)
+            }
+        }
+    }
+
+    private fun disk(dir: File, name: String) = File(dir, name)
+
+    // ------------------------------------------------------------------ viewers / previews
+
+    /** Decoded medium-resolution previews (Nikon large thumb / camera thumb) for grid + placeholder. */
+    private val quickMemory = object : LruCache<Int, ImageBitmap>(THUMB_CACHE_BYTES) {
+        override fun sizeOf(key: Int, value: ImageBitmap): Int = value.width * value.height * 4
+    }
+    private val previewDir = File(appContext.cacheDir, "previews")
+    private val videoDir = File(appContext.cacheDir, "videos")
+
+    /**
+     * Local playable copy of a camera movie for the detail viewer. With a real camera the file is
+     * streamed once into the app cache; in demo mode a short synthetic clip is encoded on device.
+     */
+    suspend fun loadVideoFile(obj: CameraObject, onProgress: (Float) -> Unit): File? {
+        val ext = obj.filename.substringAfterLast('.', "mp4").lowercase()
+            .let { if (it == "mov" || it == "mp4" || it == "m4v") it else "mp4" }
+        val f = File(videoDir, if (demoMode) "demo_${obj.handle}_v3.$ext" else "v_${obj.handle}.$ext")
+        if (f.exists() && f.length() > 0) return f
+        return withContext(Dispatchers.IO) {
+            videoDir.mkdirs()
+            try {
+                if (demoMode) {
+                    if (!DemoVideo.encode(f, 5)) {
+                        runCatching { f.delete() }
+                        log("演示视频生成失败")
+                        return@withContext null
+                    }
+                } else {
+                    val s = session ?: return@withContext null
+                    if (_connection.value !is ConnectionState.Connected) return@withContext null
+                    previewRunning = true
+                    try {
+                        downloadObject(s, obj, f, onProgress)
+                    } finally {
+                        previewRunning = false
+                    }
+                }
+                log("视频已就绪：${obj.filename} (${Fmt.bytes(f.length())})")
+                f
+            } catch (e: Exception) {
+                runCatching { f.delete() }
+                log("视频加载失败：${e.message}")
+                null
+            }
+        }
+    }
+
+    private fun putQuick(handle: Int, bmp: Bitmap): ImageBitmap {
+        val ib = bmp.asImageBitmap()
+        quickMemory.put(handle, ib)
+        return ib
+    }
+
+    /**
+     * Medium-resolution stand-in used by the grid cells and as the viewer placeholder while the
+     * original downloads: the Nikon large thumbnail (0x90C4, JPEG around 1600 px, cached in
+     * previewDir as [handle].lg.jpg) with the camera's small GetThumb image as fallback.
+     * With [allowFetch] = false only cached data is used (no USB traffic for neighbour pages).
+     */
+    suspend fun loadHiThumb(obj: CameraObject, allowFetch: Boolean): ImageBitmap? {
+        quickMemory.get(obj.handle)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            quickMemory.get(obj.handle)?.let { return@withContext it }
+            val lgFile = disk(previewDir, "${obj.handle}.lg.jpg")
+            if (lgFile.exists() && lgFile.length() > 0) {
+                val bytes = runCatching { lgFile.readBytes() }.getOrNull()
+                val bmp = bytes?.let { decodeSampled(it, 1600) }
+                if (bmp != null) return@withContext putQuick(obj.handle, bmp)
+                runCatching { lgFile.delete() }
+            }
+            if (allowFetch && obj.kind != ObjectKind.VIDEO && !heavyIo &&
+                _connection.value is ConnectionState.Connected
+            ) {
+                val s = session
+                if (s != null && s.largeThumbSupported != false) {
+                    val bytes = runCatching { s.getNikonLargeThumb(obj.handle) }.getOrNull()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        runCatching {
+                            previewDir.mkdirs()
+                            lgFile.writeBytes(bytes)
+                        }
+                        val bmp = decodeSampled(bytes, 1600)
+                        if (bmp != null) return@withContext putQuick(obj.handle, bmp)
+                    }
+                }
+            }
+            loadThumb(obj.handle)
+        }
+    }
+
+    /** Decoded originals for the viewer (up to FULL_MAX_DIM px, ARGB_8888). */
+    private val fullMemory = object : LruCache<Int, ImageBitmap>(PREVIEW_CACHE_BYTES) {
+        override fun sizeOf(key: Int, value: ImageBitmap): Int = value.width * value.height * 4
+    }
+
+    /**
+     * Sharp original for the photo on screen, loaded on demand: the full JPEG (or NEF) is
+     * downloaded once into the cache dir (progress reported) and decoded at up to [FULL_MAX_DIM]
+     * px in ARGB_8888, so the picture is not limited by the camera's 1600 px embedded preview.
+     * NEF uses its embedded JPEG; RAW data is never developed here.
+     */
+    suspend fun loadFullPreview(obj: CameraObject, onProgress: (Float) -> Unit): ImageBitmap? {
+        if (obj.kind == ObjectKind.VIDEO) return loadThumb(obj.handle)
+        fullMemory.get(obj.handle)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            fullMemory.get(obj.handle)?.let { return@withContext it }
+            val f = disk(previewDir, "${obj.handle}.bin")
+            if (!f.exists() || f.length() == 0L) {
+                if (demoMode) return@withContext null
+                val s = session ?: return@withContext null
+                if (_connection.value !is ConnectionState.Connected) return@withContext null
+                previewRunning = true
+                try {
+                    downloadObject(s, obj, f, onProgress)
+                } catch (e: Exception) {
+                    runCatching { f.delete() }
+                    log("原图下载失败：${e.message}")
+                    return@withContext null
+                } finally {
+                    previewRunning = false
+                }
+            }
+            val bytes = runCatching { f.readBytes() }.getOrNull() ?: return@withContext null
+            val jpeg = if (obj.kind == ObjectKind.RAW) runCatching { RawPreview.extractJpeg(bytes) }.getOrNull() else bytes
+            if (jpeg == null) return@withContext null
+            val bmp = decodeSampled(jpeg, FULL_MAX_DIM, Bitmap.Config.ARGB_8888) ?: return@withContext null
+            val ib = bmp.asImageBitmap()
+            fullMemory.put(obj.handle, ib)
+            trimPreviewCache()
+            ib
+        }
+    }
+
+    /**
+     * Keeps the preview cache dir bounded: once it grows past [PREVIEW_DISK_BYTES] the oldest
+     * cached files (and their in-memory copies) are dropped.
+     */
+    private fun trimPreviewCache() {
+        try {
+            val files = previewDir.listFiles()?.filter { it.isFile } ?: return
+            var total = files.sumOf { it.length() }
+            if (total <= PREVIEW_DISK_BYTES) return
+            for (f in files.sortedBy { it.lastModified() }) {
+                if (total <= PREVIEW_DISK_BYTES) break
+                val len = f.length()
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    total -= len
+                    val h = f.name.substringBefore('.').toIntOrNull()
+                    if (h != null) {
+                        quickMemory.remove(h)
+                        fullMemory.remove(h)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------------ filtered copy export
+
+    /**
+     * Bakes the selected look into a new full-size JPEG and writes it to the phone gallery as
+     * "<name>_<preset>.jpg" in Pictures/Tether. JPEG originals keep their EXIF block; NEF uses its
+     * embedded JPEG. Returns the saved display name.
+     */
+    suspend fun exportFilteredCopy(obj: CameraObject, spec: FilterSpec, quality: Int = 92): String {
+        if (spec.isIdentity) throw IOException("没有应用滤镜")
+        val q = quality.coerceIn(40, 100)
+        val srcIb = fullMemory.get(obj.handle) ?: loadFullPreview(obj) {}
+            ?: throw IOException("原图还没准备好，请稍后再试")
+        val src = srcIb.asAndroidBitmap()
+        return withContext(Dispatchers.IO) {
+            val filtered = PhotoFilters.render(src, spec)
+            val out = java.io.ByteArrayOutputStream()
+            filtered.compress(Bitmap.CompressFormat.JPEG, q, out)
+            filtered.recycle()
+            var bytes = out.toByteArray()
+            if (obj.kind == ObjectKind.JPEG) {
+                val head = readHead(disk(previewDir, "${obj.handle}.bin"), 160 * 1024)
+                if (head != null) bytes = ExifLite.copyExif(head, bytes)
+            }
+            val base = obj.filename.substringBeforeLast('.').ifBlank { "IMG_${obj.handle}" }
+            val name = "${base}_${spec.preset.id}.jpg"
+            val saverObj = CameraObject(
+                handle = obj.handle,
+                filename = name,
+                formatCode = Ptp.OFC_EXIF_JPEG,
+                size = bytes.size.toLong(),
+                width = src.width,
+                height = src.height,
+                captureDate = obj.captureDate,
+                kind = ObjectKind.JPEG
+            )
+            val target = MediaSaver.create(appContext, saverObj)
+            try {
+                target.stream.write(bytes)
+                MediaSaver.finalize(appContext, target)
+            } catch (e: Exception) {
+                MediaSaver.delete(appContext, target)
+                throw e
+            }
+            recordSaved(bytes.size.toLong())
+            log("已保存滤镜版 ${target.relativePath}/${target.displayName}（质量 $q）")
+            target.displayName
+        }
+    }
+
+    // ------------------------------------------------------------------ EXIF (flash details etc.)
+
+    private val exifMemory = object : LruCache<Int, ExifLite.Photo>(64) {}
+
+    /**
+     * Reads the EXIF block (flash settings, lens, exposure) of a shot from the bytes already
+     * cached for its preview: the full download when present, otherwise the Nikon large thumbnail.
+     * Never triggers a download; returns null when no EXIF-bearing bytes are cached yet.
+     */
+    suspend fun loadPhotoExif(obj: CameraObject): ExifLite.Photo? {
+        if (obj.kind == ObjectKind.VIDEO) return null
+        exifMemory.get(obj.handle)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val jpeg = exifJpegBytes(obj) ?: return@withContext null
+            val photo = runCatching { ExifLite.parse(jpeg) }.getOrNull() ?: return@withContext null
+            exifMemory.put(obj.handle, photo)
+            photo
+        }
+    }
+
+    private fun exifJpegBytes(obj: CameraObject): ByteArray? {
+        val bin = disk(previewDir, "${obj.handle}.bin")
+        if (obj.kind == ObjectKind.RAW) {
+            if (!bin.exists() || bin.length() == 0L) return null
+            val all = runCatching { bin.readBytes() }.getOrNull() ?: return null
+            return runCatching { RawPreview.extractJpeg(all) }.getOrNull()
+        }
+        // EXIF lives in the APP1 segment directly after SOI: the first 96 KiB are enough
+        if (bin.exists() && bin.length() > 0) return readHead(bin)
+        val lg = disk(previewDir, "${obj.handle}.lg.jpg")
+        if (lg.exists() && lg.length() > 0) return readHead(lg)
+        return null
+    }
+
+    private fun readHead(f: File, max: Int = 96 * 1024): ByteArray? = runCatching {
+        java.io.FileInputStream(f).use { ins ->
+            val buf = ByteArray(minOf(f.length(), max.toLong()).toInt())
+            var off = 0
+            while (off < buf.size) {
+                val n = ins.read(buf, off, buf.size - off)
+                if (n <= 0) break
+                off += n
+            }
+            if (off == buf.size) buf else buf.copyOf(off)
+        }
+    }.getOrNull()
+
+    private fun downloadObject(s: PtpSession, obj: CameraObject, file: File, onProgress: (Float) -> Unit) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".part")
+        try {
+            FileOutputStream(tmp).use { out ->
+                s.getObject(obj.handle, onProgress = { done, total ->
+                    val t = if (total > 0) total else obj.size
+                    if (t > 0) onProgress((done.toFloat() / t).coerceIn(0f, 1f))
+                }, sink = { buf, len -> out.write(buf, 0, len) })
+                out.flush()
+            }
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            throw e
+        }
+    }
+
+    private fun decodeSampled(bytes: ByteArray, maxDim: Int, config: Bitmap.Config = Bitmap.Config.RGB_565): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        } catch (_: Exception) {
+            return null
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = config
+        }
+        return try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // ------------------------------------------------------------------ transfer queue
+
+    private fun mutateTransfers(f: (List<TransferItem>) -> List<TransferItem>) {
+        synchronized(transferLock) {
+            _transfers.value = f(_transfers.value)
+        }
+    }
+
+    private fun updateTransfer(handle: Int, transform: (TransferItem) -> TransferItem) {
+        mutateTransfers { list -> list.map { if (it.handle == handle) transform(it) else it } }
+    }
+
+    private fun failActiveTransfers(reason: String) {
+        mutateTransfers { list ->
+            list.map {
+                if (it.isActive) it.copy(state = TransferState.FAILED, error = reason, speedBps = 0) else it
+            }
+        }
+    }
+
+    fun enqueueTransfer(objs: List<CameraObject>) {
+        if (objs.isEmpty()) return
+        var added = false
+        mutateTransfers { list ->
+            val activeHandles = list.filter { it.isActive }.map { it.handle }.toSet()
+            val fresh = objs.filter { it.handle !in activeHandles }
+                .map { TransferItem(handle = it.handle, filename = it.filename, kind = it.kind, total = it.size) }
+            if (fresh.isNotEmpty()) added = true
+            list + fresh
+        }
+        if (added) {
+            transferSignal.trySend(Unit)
+            if (_connection.value is ConnectionState.Connected) {
+                runCatching {
+                    ContextCompat.startForegroundService(appContext, Intent(appContext, TransferService::class.java))
+                }
+            }
+        }
+    }
+
+    fun cancelTransfer(handle: Int) {
+        val cur = _transfers.value.firstOrNull { it.handle == handle } ?: return
+        when (cur.state) {
+            TransferState.QUEUED -> updateTransfer(handle) {
+                it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0)
+            }
+            TransferState.RUNNING -> {
+                cancelCurrent = true
+                updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消") }
+            }
+            else -> Unit
+        }
+    }
+
+    fun clearFinishedTransfers() {
+        mutateTransfers { list -> list.filter { it.isActive } }
+    }
+
+    private suspend fun transferWorker() {
+        for (sig in transferSignal) {
+            while (true) {
+                val next = _transfers.value.firstOrNull { it.state == TransferState.QUEUED } ?: break
+                if (!demoMode && (_connection.value !is ConnectionState.Connected || session == null)) {
+                    failActiveTransfers("相机未连接")
+                    break
+                }
+                processTransfer(next.handle)
+            }
+        }
+    }
+
+    private suspend fun processTransfer(handle: Int) {
+        val item = _transfers.value.firstOrNull { it.handle == handle } ?: return
+        if (item.state != TransferState.QUEUED) return
+        if (demoMode) {
+            processDemoTransfer(handle, item)
+            return
+        }
+        val s = session
+        if (s == null) {
+            updateTransfer(handle) { it.copy(state = TransferState.FAILED, error = "相机未连接") }
+            return
+        }
+        updateTransfer(handle) {
+            it.copy(state = TransferState.RUNNING, startedAt = System.currentTimeMillis(), error = null, speedBps = 0)
+        }
+        transferRunning = true
+        cancelCurrent = false
+        var target: MediaSaver.Target? = null
+        var aborted = false
+        try {
+            val obj = CameraObject(handle, item.filename, 0, item.total, 0, 0, "", item.kind)
+            val tgt = MediaSaver.create(appContext, obj)
+            target = tgt
+            val out = tgt.stream
+            var lastTime = 0L
+            var lastBytes = 0L
+            var speed = 0L
+            try {
+                s.getObject(handle, onProgress = { done, total ->
+                    if (cancelCurrent) throw TransferAbortedException()
+                    val now = System.currentTimeMillis()
+                    if (now - lastTime >= 150 || done == total) {
+                        if (lastTime > 0 && now > lastTime) {
+                            val inst = (done - lastBytes) * 1000L / (now - lastTime)
+                            speed = if (speed == 0L) inst else (speed * 2 + inst) / 3
+                        }
+                        lastTime = now
+                        lastBytes = done
+                        updateTransfer(handle) {
+                            it.copy(
+                                transferred = done,
+                                total = if (total > 0) total else it.total,
+                                speedBps = speed
+                            )
+                        }
+                    }
+                }, sink = { buf, len ->
+                    if (cancelCurrent) throw TransferAbortedException()
+                    out.write(buf, 0, len)
+                })
+            } catch (_: TransferAbortedException) {
+                aborted = true
+            }
+            if (aborted) {
+                MediaSaver.delete(appContext, tgt)
+                updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
+                runCatching { s.recover() }
+                log("已取消传输：${item.filename}")
+                return
+            }
+            MediaSaver.finalize(appContext, tgt)
+            val savedBytes = _transfers.value.firstOrNull { it.handle == handle }?.total ?: item.total
+            recordSaved(savedBytes)
+            updateTransfer(handle) {
+                it.copy(
+                    state = TransferState.DONE,
+                    transferred = it.total,
+                    speedBps = 0,
+                    savedName = tgt.displayName,
+                    savedLocation = tgt.relativePath
+                )
+            }
+            log("已保存 ${item.filename} → ${tgt.relativePath}/${tgt.displayName}")
+            if (_connection.value is ConnectionState.Connected) {
+                runCatching { _storage.value = s.getStorageInfo(storageId) }
+            }
+        } catch (e: Exception) {
+            target?.let { MediaSaver.delete(appContext, it) }
+            runCatching { s.recover() }
+            if (cancelCurrent) {
+                updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
+            } else {
+                log("传输失败 ${item.filename}：${e.message}")
+                updateTransfer(handle) {
+                    it.copy(state = TransferState.FAILED, error = e.message ?: "传输失败", speedBps = 0)
+                }
+            }
+        } finally {
+            cancelCurrent = false
+            transferRunning = false
+        }
+    }
+
+    // ------------------------------------------------------------------ live view (Nikon 0x9201 / 0x9203)
+
+    private val _liveView = MutableStateFlow(LiveViewState())
+    val liveView: StateFlow<LiveViewState> = _liveView
+
+    private var liveViewJob: Job? = null
+
+    @Volatile
+    private var liveViewActive = false
+
+    /** Bumped on every start so a finishing old session never resets a newer one's state. */
+    @Volatile
+    private var liveViewToken = 0
+
+    /**
+     * Starts the live-view stream.
+     *  - Real body: optional LiveViewProhibitCondition check (0xD1A4) → optional ChangeCameraMode(1)
+     *    (0x90C2) → StartLiveView (0x9201, retried while DeviceBusy) → optional DeviceReady
+     *    (0x90C8) → GetLiveViewImg (0x9203) loop. Each payload is a proprietary header + JPEG
+     *    (see [LiveViewFrames]). Leaving sends EndLiveView (0x9202) and ChangeCameraMode(0).
+     *  - Demo build: synthesised moving frames so the screen can be exercised on an emulator.
+     */
+    fun startLiveView() {
+        val cur = liveViewJob
+        if (cur != null && cur.isActive && !cur.isCancelled && liveViewActive &&
+            _liveView.value.phase != LiveViewPhase.ERROR
+        ) return
+        liveViewActive = false
+        cur?.cancel()
+        liveViewActive = true
+        liveViewToken++
+        val token = liveViewToken
+        _liveView.value = LiveViewState(phase = LiveViewPhase.STARTING)
+        liveViewJob = appScope.launch {
+            if (cur != null && cur.isActive) withTimeoutOrNull(6000) { cur.join() }
+            if (token != liveViewToken) return@launch
+            try {
+                if (demoMode) runDemoLiveView() else runLiveViewSession()
+            } finally {
+                if (token == liveViewToken && _liveView.value.phase != LiveViewPhase.ERROR) {
+                    _liveView.value = LiveViewState()
+                }
+            }
+        }
+    }
+
+    /** Signals the loop to stop; EndLiveView is still sent by the loop's finally block. */
+    fun stopLiveView() {
+        liveViewActive = false
+        liveViewJob?.cancel()
+    }
+
+    /** Stops streaming and waits for the cleanup (EndLiveView / ChangeCameraMode(0)) to finish. */
+    suspend fun stopLiveViewAndWait(timeoutMs: Long = 5000) {
+        liveViewActive = false
+        val j = liveViewJob
+        j?.cancel()
+        if (j != null && j.isActive) withTimeoutOrNull(timeoutMs) { j.join() }
+        if (_liveView.value.phase != LiveViewPhase.ERROR) _liveView.value = LiveViewState()
+    }
+
+    /**
+     * Sends Nikon AfDrive (0x90C1) while live view is active. The outcome is reported through
+     * [LiveViewState.focusMessage] in plain Chinese; failures never throw into the UI.
+     */
+    fun liveViewFocus() {
+        if (_liveView.value.focusing) return
+        if (demoMode) {
+            appScope.launch {
+                _liveView.update { it.copy(focusing = true, focusMessage = null) }
+                delay(650)
+                _liveView.update { it.copy(focusing = false, focusMessage = "已合焦（演示）") }
+                delay(1800)
+                _liveView.update { if (it.focusMessage == "已合焦（演示）") it.copy(focusMessage = null) else it }
+            }
+            return
+        }
+        if (_liveView.value.phase != LiveViewPhase.STREAMING) return
+        appScope.launch(Dispatchers.IO) {
+            _liveView.update { it.copy(focusing = true, focusMessage = null) }
+            try {
+                val s = session ?: return@launch
+                // Most bodies want one parameter (0xFFFFFFFF = drive now); some accept none.
+                var code = -1
+                for (params in listOf(intArrayOf(Ptp.NIKON_AF_NONE), IntArray(0))) {
+                    val r = runCatching { s.tryOperation(Ptp.OP_NIKON_AF_DRIVE, params, 6000) }.getOrNull() ?: continue
+                    code = r.code
+                    log("对焦 AfDrive(参数 ${params.size}) → ${Ptp.responseName(code)}")
+                    if (code == Ptp.RC_OK) break
+                    if (code != Ptp.RC_PARAMETER_NOT_SUPPORTED && code != Ptp.RC_OPERATION_NOT_SUPPORTED &&
+                        code != Ptp.RC_GENERAL_ERROR
+                    ) break
+                }
+                val msg = when (code) {
+                    Ptp.RC_OK -> {
+                        val ops = _deviceInfo.value?.operations ?: emptySet()
+                        if (Ptp.OP_NIKON_DEVICE_READY in ops) {
+                            val deadline = SystemClock.elapsedRealtime() + 4000
+                            while (SystemClock.elapsedRealtime() < deadline) {
+                                val r = runCatching {
+                                    s.tryOperation(Ptp.OP_NIKON_DEVICE_READY, IntArray(0), 1500)
+                                }.getOrNull()
+                                if (r == null || r.code == Ptp.RC_OK) break
+                                if (r.code != Ptp.RC_DEVICE_BUSY) break
+                                delay(80)
+                            }
+                        }
+                        "对焦完成"
+                    }
+                    Ptp.RC_NIKON_OUT_OF_FOCUS -> "未合焦，请对准目标再试"
+                    Ptp.RC_NIKON_HARDWARE_ERROR -> "未能对焦（可能处于手动对焦或超出对焦距离）"
+                    Ptp.RC_NIKON_INVALID_STATUS -> "当前状态不能自动对焦"
+                    Ptp.RC_ACCESS_DENIED -> "相机拒绝自动对焦"
+                    Ptp.RC_OPERATION_NOT_SUPPORTED -> "该机身不支持 PTP 自动对焦"
+                    Ptp.RC_DEVICE_BUSY -> "相机忙，请稍后再试"
+                    -1 -> "相机没有回应自动对焦"
+                    else -> "对焦未成功（${Ptp.responseName(code)}）"
+                }
+                _liveView.update { it.copy(focusing = false, focusMessage = msg) }
+                delay(2200)
+                _liveView.update { if (it.focusMessage == msg) it.copy(focusMessage = null) else it }
+            } catch (e: Exception) {
+                _liveView.update { it.copy(focusing = false, focusMessage = "对焦失败：${e.message ?: "请重试"}") }
+            }
+        }
+    }
+
+    /**
+     * Takes one still while the live-view overlay is open: the stream is stopped first (Nikon
+     * bodies refuse a capture with live view running), the normal capture pipeline runs and the
+     * terminal [CaptureState] is returned; the caller may call [startLiveView] again afterwards.
+     */
+    suspend fun captureFromLiveView(): CaptureState {
+        stopLiveViewAndWait()
+        delay(240) // the body needs a moment after EndLiveView before accepting the shutter
+        _capture.value = CaptureState.Idle
+        capture()
+        val deadline = SystemClock.elapsedRealtime() + 32_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            when (val st = _capture.value) {
+                is CaptureState.Captured, is CaptureState.Error -> return st
+                else -> delay(120)
+            }
+        }
+        return CaptureState.Error("拍摄超时，请查看相机状态")
+    }
+
+    private suspend fun runLiveViewSession() = withContext(Dispatchers.IO) {
+        val s = session
+        if (s == null || _connection.value !is ConnectionState.Connected) {
+            _liveView.value = LiveViewState(phase = LiveViewPhase.ERROR, error = "相机未连接")
+            return@withContext
+        }
+        val ops = _deviceInfo.value?.operations ?: emptySet()
+        val props = _deviceInfo.value?.properties ?: emptySet()
+        var liveViewStarted = false
+        var switchedMode = false
+        var exitError: Pair<String, String?>? = null
+        try {
+            // 1) LiveViewProhibitCondition (0xD1A4): when exposed, non-zero explains the refusal.
+            if (Ptp.PROP_NIKON_LIVE_VIEW_PROHIBIT in props) {
+                val r = runCatching {
+                    s.tryOperation(Ptp.OP_GET_DEVICE_PROP_VALUE, intArrayOf(Ptp.PROP_NIKON_LIVE_VIEW_PROHIBIT), 2000)
+                }.getOrNull()
+                val payload = r?.payload
+                if (r != null && r.code == Ptp.RC_OK && payload != null && payload.size >= 4) {
+                    val cond = PtpReader(payload).u32()
+                    if (cond != 0L) {
+                        exitError = "相机当前禁止实时取景" to
+                            "禁止条件 0x%08X（常见原因：未插存储卡、相机正在处理拍摄、模式拨盘不在 P/A/S/M）".format(cond)
+                    }
+                }
+            }
+            // 2) PC control mode, only when the body advertises 0x90C2.
+            if (exitError == null && Ptp.OP_NIKON_CHANGE_CAMERA_MODE in ops) {
+                val r = runCatching { s.tryOperation(Ptp.OP_NIKON_CHANGE_CAMERA_MODE, intArrayOf(1), 2500) }.getOrNull()
+                if (r?.code == Ptp.RC_OK) switchedMode = true
+                else log("实时取景：ChangeCameraMode(1) → ${r?.let { Ptp.responseName(it.code) } ?: "无响应"}")
+            }
+            // 3) StartLiveView (0x9201), retried while DeviceBusy.
+            if (exitError == null) {
+                val deadline = SystemClock.elapsedRealtime() + 5000
+                var lastCode = -1
+                while (true) {
+                    val r = runCatching { s.tryOperation(Ptp.OP_NIKON_START_LIVE_VIEW, IntArray(0), 5000) }.getOrNull()
+                    if (r == null) {
+                        lastCode = -1
+                        break
+                    }
+                    lastCode = r.code
+                    if (r.code == Ptp.RC_OK) {
+                        liveViewStarted = true
+                        break
+                    }
+                    if (r.code == Ptp.RC_DEVICE_BUSY && SystemClock.elapsedRealtime() < deadline) {
+                        delay(120)
+                        continue
+                    }
+                    break
+                }
+                if (!liveViewStarted) {
+                    exitError = if (lastCode == -1) {
+                        "相机没有响应实时取景请求" to null
+                    } else {
+                        liveViewStartFailure(lastCode)
+                    }
+                    log("实时取景启动失败：${if (lastCode == -1) "无响应" else "0x%04X ${Ptp.responseName(lastCode)}".format(lastCode)}")
+                }
+            }
+            if (exitError != null) return@withContext
+            log("实时取景已启动（ChangeCameraMode=$switchedMode）")
+
+            // 4) DeviceReady (0x90C8) best effort when the body advertses it.
+            if (Ptp.OP_NIKON_DEVICE_READY in ops) {
+                val deadline = SystemClock.elapsedRealtime() + 3000
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    val r = runCatching { s.tryOperation(Ptp.OP_NIKON_DEVICE_READY, IntArray(0), 1500) }.getOrNull()
+                    if (r == null || r.code == Ptp.RC_OK) break
+                    if (r.code != Ptp.RC_DEVICE_BUSY) break
+                    delay(60)
+                }
+            }
+
+            // 5) Frame loop.
+            var lastFrameAt = 0L
+            var emaFps = 0f
+            var count = 0
+            var notLiveCount = 0
+            var ioFailures = 0
+            while (liveViewActive && _connection.value is ConnectionState.Connected) {
+                if (!isActive) break
+                val pkt: PtpPacket = try {
+                    s.tryOperation(Ptp.OP_NIKON_GET_LIVE_VIEW_IMG, IntArray(0), 2500)
+                } catch (e: Exception) {
+                    ioFailures++
+                    log("实时取景取帧异常（$ioFailures）：${e.message}")
+                    if (ioFailures >= 3) {
+                        exitError = "实时取景取帧失败" to (e.message ?: "USB 传输错误")
+                        break
+                    }
+                    delay(140)
+                    continue
+                }
+                when (pkt.code) {
+                    Ptp.RC_OK -> {
+                        ioFailures = 0
+                        notLiveCount = 0
+                        val jpeg = pkt.payload?.let { LiveViewFrames.extractJpeg(it) }
+                        if (jpeg != null) {
+                            val bmp = decodeSampled(jpeg, 1920, Bitmap.Config.ARGB_8888)
+                            if (bmp != null) {
+                                val now = SystemClock.elapsedRealtime()
+                                if (lastFrameAt > 0L) {
+                                    val inst = 1000f / (now - lastFrameAt).coerceAtLeast(1L)
+                                    emaFps = if (emaFps == 0f) inst else emaFps * 0.78f + inst * 0.22f
+                                }
+                                lastFrameAt = now
+                                count++
+                                val cur = _liveView.value
+                                _liveView.value = LiveViewState(
+                                    phase = LiveViewPhase.STREAMING,
+                                    frame = bmp.asImageBitmap(),
+                                    frameWidth = bmp.width,
+                                    frameHeight = bmp.height,
+                                    fps = emaFps,
+                                    frames = count,
+                                    focusing = cur.focusing,
+                                    focusMessage = cur.focusMessage
+                                )
+                            }
+                        }
+                    }
+                    Ptp.RC_DEVICE_BUSY, Ptp.RC_NIKON_NOT_LIVE_VIEW -> {
+                        notLiveCount++
+                        if (notLiveCount > 90 && _liveView.value.phase != LiveViewPhase.STREAMING) {
+                            exitError = "实时取景没有输出画面" to
+                                "机身接受了启动命令但未返回画面（可能仍在回放/菜单界面，或当前模式不支持）"
+                            break
+                        }
+                        delay(60)
+                    }
+                    else -> {
+                        exitError = liveViewStartFailure(pkt.code)
+                        break
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            exitError = "实时取景中断" to (e.message ?: "未知错误")
+        } finally {
+            if (liveViewStarted) {
+                val r = runCatching { s.tryOperation(Ptp.OP_NIKON_END_LIVE_VIEW, IntArray(0), 2000) }.getOrNull()
+                log("实时取景已结束：EndLiveView → ${r?.let { Ptp.responseName(it.code) } ?: "无响应"}")
+            }
+            if (switchedMode) {
+                runCatching { s.tryOperation(Ptp.OP_NIKON_CHANGE_CAMERA_MODE, intArrayOf(0), 1500) }
+            }
+            val err = exitError
+            if (err != null) {
+                _liveView.value = LiveViewState(phase = LiveViewPhase.ERROR, error = err.first, detail = err.second)
+            } else if (_liveView.value.phase != LiveViewPhase.ERROR) {
+                _liveView.value = LiveViewState()
+            }
+        }
+    }
+
+    /** Synthetic live view for demo builds: moving sun, hills and a sliding marker (~11 fps). */
+    private suspend fun runDemoLiveView() = coroutineScope {
+        delay(450)
+        val w = 720
+        val h = 480
+        val sky = LinearGradient(
+            0f, 0f, 0f, h * 0.85f,
+            intArrayOf(0xFF35548A.toInt(), 0xFF8E86A6.toInt(), 0xFFF0B072.toInt()),
+            floatArrayOf(0f, 0.62f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        var emaFps = 0f
+        var lastFrameAt = 0L
+        var i = 0
+        while (isActive) {
+            val t = i * 0.11f
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            p.shader = sky
+            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+            p.shader = null
+            // sun drifting across the sky
+            p.color = Color.rgb(255, 226, 170)
+            c.drawCircle(w * 0.5f + sin(t) * w * 0.24f, h * 0.40f + cos(t * 0.6f) * h * 0.03f, 46f, p)
+            // hills
+            val hills = Path().apply {
+                moveTo(0f, h * 0.74f)
+                quadTo(w * 0.20f, h * 0.60f, w * 0.42f, h * 0.72f)
+                quadTo(w * 0.64f, h * 0.84f, w * 0.80f, h * 0.68f)
+                quadTo(w * 0.92f, h * 0.60f, w.toFloat(), h * 0.70f)
+                lineTo(w.toFloat(), h.toFloat())
+                lineTo(0f, h.toFloat())
+                close()
+            }
+            p.color = Color.rgb(36, 44, 64)
+            c.drawPath(hills, p)
+            // foreground road + sliding marker so the motion is obvious on screen
+            p.color = Color.rgb(22, 26, 36)
+            c.drawRect(0f, h * 0.84f, w.toFloat(), h.toFloat(), p)
+            p.color = Color.argb(240, 255, 255, 255)
+            val dotX = 44f + ((i * 11) % (w - 88))
+            c.drawCircle(dotX, h * 0.90f, 9f, p)
+            p.color = Color.argb(190, 255, 255, 255)
+            p.textSize = 23f
+            c.drawText("LIVE VIEW · 演示画面", 26f, 45f, p)
+            val now = SystemClock.elapsedRealtime()
+            if (lastFrameAt > 0L) {
+                val inst = 1000f / (now - lastFrameAt).coerceAtLeast(1L)
+                emaFps = if (emaFps == 0f) inst else emaFps * 0.78f + inst * 0.22f
+            }
+            lastFrameAt = now
+            i++
+            val cur = _liveView.value
+            _liveView.value = LiveViewState(
+                phase = LiveViewPhase.STREAMING,
+                frame = bmp.asImageBitmap(),
+                frameWidth = w,
+                frameHeight = h,
+                fps = emaFps,
+                frames = i,
+                focusing = cur.focusing,
+                focusMessage = cur.focusMessage
+            )
+            delay(85)
+        }
+    }
+
+    // ------------------------------------------------------------------ remote shutter
+
+    val supportsCapture: Boolean
+        get() {
+            val ops = _deviceInfo.value?.operations ?: return false
+            return ops.isEmpty() || ops.contains(Ptp.OP_INITIATE_CAPTURE)
+        }
+
+    fun capture() {
+        if (captureBusy) return
+        appScope.launch {
+            if (demoMode) {
+                runDemoCapture()
+                return@launch
+            }
+            val s = session ?: return@launch
+            if (_connection.value !is ConnectionState.Connected) return@launch
+            captureBusy = true
+            _capture.value = CaptureState.Busy
+            try {
+                val before = withContext(Dispatchers.IO) { s.getObjectHandles(storageId).toSet() }
+                val accepted = releaseShutter(s)
+                if (!accepted) {
+                    _capture.value = CaptureState.Error("相机未接受快门指令（可能当前模式或固件不支持 USB 释放）")
+                    return@launch
+                }
+                val deadline = System.currentTimeMillis() + 25_000
+                var found: CameraObject? = null
+                var lastErr: String? = null
+                var useEvents = true
+                var eventHandle: Int? = null
+                while (System.currentTimeMillis() < deadline) {
+                    delay(300)
+                    // 1) Nikon event queue: new object handles are reported here and often do NOT appear
+                    //    in GetObjectHandles for SDRAM-shot images.
+                    if (useEvents) {
+                        val events = runCatching { withContext(Dispatchers.IO) { s.getNikonEvents() } }.getOrNull()
+                        if (events == null) {
+                            useEvents = false
+                        } else {
+                            val ev = events.firstOrNull { (code, param) ->
+                                (code == Ptp.EVENT_OBJECT_ADDED || code == Ptp.EVENT_OBJECT_ADDED_ALT || code == Ptp.EVENT_OBJECT_ADDED_SDRAM) &&
+                                    param != 0 && param !in before
+                            }
+                            if (ev != null) eventHandle = ev.second
+                        }
+                    }
+                    // 2) handle list diff: some bodies append the new capture to the card listing
+                    var handle = eventHandle
+                    if (handle == null) {
+                        val handles = try {
+                            withContext(Dispatchers.IO) { s.getObjectHandles(storageId) }
+                        } catch (e: Exception) {
+                            lastErr = e.message
+                            null
+                        }
+                        handle = handles?.firstOrNull { it !in before }
+                    }
+                    if (handle != null) {
+                        val oi = runCatching { withContext(Dispatchers.IO) { s.getObjectInfo(handle) } }.getOrNull()
+                        if (oi != null) {
+                            val obj = oi.toCameraObject()
+                            if (obj != null) {
+                                delay(250) // let the camera finish flushing the file
+                                found = obj
+                                _objects.value = listOf(obj) + _objects.value.filter { it.handle != obj.handle }
+                                if (_catalog.value is CatalogState.Loaded) {
+                                    _catalog.value = CatalogState.Loaded(_objects.value.size)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                val obj = found
+                if (obj == null) {
+                    _capture.value = CaptureState.Error(lastErr ?: "未检测到新照片（相机可能仍在写入存储卡，稍后可在图库刷新）")
+                    return@launch
+                }
+                _capture.value = CaptureState.Captured(obj.handle, obj.filename)
+                log("拍摄完成：${obj.filename} (${Fmt.bytes(obj.size)})")
+                if (_autoSave.value) {
+                    enqueueTransfer(listOf(obj))
+                }
+            } catch (e: Exception) {
+                log("拍摄失败：${e.message}")
+                _capture.value = CaptureState.Error(e.message ?: "拍摄失败")
+            } finally {
+                captureBusy = false
+                runCatching { _storage.value = s.getStorageInfo(storageId) }
+            }
+        }
+    }
+
+    /**
+     * Nikon bodies expose shutter release through vendor opcodes (0x9207 / 0x90C0) rather than
+     * standard InitiateCapture. Try them in order of preference and fall back to PTP 0x100E.
+     */
+    private fun releaseShutter(s: PtpSession): Boolean {
+        val attempts = listOf(
+            Triple(Ptp.OP_NIKON_CAPTURE_REC_IN_MEDIA, intArrayOf(Ptp.NIKON_AF_NONE, Ptp.NIKON_MEDIA_CARD), "0x9207 不AF/存卡"),
+            Triple(Ptp.OP_NIKON_CAPTURE_REC_IN_MEDIA, intArrayOf(Ptp.NIKON_AF_FIRST, Ptp.NIKON_MEDIA_CARD), "0x9207 先AF/存卡"),
+            Triple(Ptp.OP_NIKON_CAPTURE_REC_IN_MEDIA, intArrayOf(Ptp.NIKON_AF_NONE, Ptp.NIKON_MEDIA_CARD, 0), "0x9207 三参数"),
+            Triple(Ptp.OP_NIKON_CAPTURE_IN_SDRAM, intArrayOf(Ptp.NIKON_AF_NONE), "0x90C0"),
+            Triple(Ptp.OP_INITIATE_CAPTURE, intArrayOf(0, 0), "PTP 0x100E")
+        )
+        for ((op, params, label) in attempts) {
+            val r = try {
+                s.runOperation(op, params, 20000)
+            } catch (e: Exception) {
+                log("快门 $label → 异常 ${e.message}")
+                continue
+            }
+            log("快门 $label → ${Ptp.responseName(r.code)}")
+            if (r.code == Ptp.RC_OK) return true
+        }
+        return false
+    }
+
+    fun dismissCaptureStatus() {
+        if (_capture.value !is CaptureState.Busy) _capture.value = CaptureState.Idle
+    }
+
+    fun setAutoSave(enabled: Boolean) {
+        _autoSave.value = enabled
+        prefs.edit().putBoolean("auto_save", enabled).apply()
+    }
+
+    // ------------------------------------------------------------------ demo mode (debug builds only)
+
+    /**
+     * Simulated camera for emulators / UI testing. Only callable from debug builds (the button is
+     * hidden in release). It never touches USB; thumbnails/previews are generated JPEGs placed in the
+     * normal cache folders, transfers go through MediaStore and capture fabricates a new frame.
+     */
+    fun enterDemoMode() {
+        if (!BuildConfig.DEBUG) return
+        appScope.launch {
+            stopLiveView()
+            cleanupPtp()
+            demoMode = true
+            manualDisconnect = false
+            val objs = prepDemoMedia()
+            resetLensTracking()
+            demoLensIndex = 0
+            val demoSpec = LensCatalog.zoom
+            lensSpec = demoSpec
+            lensGen = 1
+            _lens.value = LensState(
+                focalLengthMm = 70.0,
+                fNumber = 4.5,
+                exposureTimeSec = 0.004,
+                iso = 400,
+                exposureBiasEv = 0.0,
+                exposureProgram = 3,
+                battery = 86,
+                flashMode = DEMO_FLASH_MODE,
+                lensSpec = demoSpec,
+                lensGeneration = lensGen
+            )
+            settingDescs.clear()
+            demoSettings = buildDemoSettings()
+            _cameraSettings.value = demoSettings
+            _storage.value = PtpStorageInfo(1, 32L shl 30, 12_884_901_888L, 1240, "SD 卡")
+            _deviceInfo.value = PtpDeviceInfo("Nikon", "Nikon D7100 (演示)", "1.00", "DEMO", emptySet(), emptySet())
+            _objects.value = objs
+            _catalog.value = CatalogState.Loaded(objs.size)
+            _capture.value = CaptureState.Idle
+            log("演示模式：模拟相机已连接（不访问 USB）")
+            _connection.value = ConnectionState.Connected("Nikon D7100 (演示)", "Nikon", "DEMO")
+            // warm the synthetic demo clips in the background so the viewer opens instantly
+            appScope.launch(Dispatchers.IO) {
+                objs.filter { it.kind == ObjectKind.VIDEO }.forEach { v -> runCatching { loadVideoFile(v) {} } }
+            }
+        }
+    }
+
+    /** Debug-only: cycles 18-140 → 50mm f/1.8 → unrecognised (bare body) → 18-140 ... */
+    fun demoCycleLens() {
+        if (!demoMode || !BuildConfig.DEBUG) return
+        demoLensIndex = (demoLensIndex + 1) % 3
+        lensGen += 1
+        lensViolations = 0
+        when (demoLensIndex) {
+            0 -> {
+                val spec = LensCatalog.zoom
+                lensSpec = spec
+                _lens.value = _lens.value.copy(
+                    focalLengthMm = 70.0, fNumber = 4.5, lensSpec = spec, lensGeneration = lensGen
+                )
+                log("演示：更换镜头 → ${spec.name}")
+            }
+            1 -> {
+                val spec = LensCatalog.prime
+                lensSpec = spec
+                _lens.value = _lens.value.copy(
+                    focalLengthMm = 50.0, fNumber = 1.8, lensSpec = spec, lensGeneration = lensGen
+                )
+                log("演示：更换镜头 → ${spec.name}")
+            }
+            else -> {
+                lensSpec = null
+                _lens.value = _lens.value.copy(
+                    focalLengthMm = null, fNumber = null, lensSpec = null, lensGeneration = lensGen
+                )
+                log("演示：未识别到镜头，仅显示机身")
+            }
+        }
+    }
+
+    private fun prepDemoMedia(): List<CameraObject> {
+        thumbDir.mkdirs()
+        previewDir.mkdirs()
+        exifMemory.evictAll()
+        // 33 shots (DSC_4800 .. DSC_4832) so the library has more than one page of 18 to page through:
+        // every 7th shot is a JPG+NEF pair, a few are movies, the rest are JPG only.
+        val movies = setOf(4828, 4816, 4804)
+        val names = ArrayList<String>()
+        var n = 4832
+        while (n >= 4800) {
+            when {
+                n in movies -> names.add("DSC_$n.MOV")
+                n % 7 == 0 -> { names.add("DSC_$n.JPG"); names.add("DSC_$n.NEF") }
+                else -> names.add("DSC_$n.JPG")
+            }
+            n--
+        }
+        val objs = ArrayList<CameraObject>(names.size)
+        names.forEachIndexed { i, name ->
+            val handle = 140 - i
+            val kind = kindFromFilename(name)
+            val w = 1600
+            val h = if (kind == ObjectKind.VIDEO) 900 else 1067
+            // synthetic shots carry a real EXIF block so the viewer's flash / exposure details have data
+            val bytes = if (kind == ObjectKind.VIDEO) makeDemoJpeg(i, w, h)
+            else ExifLite.inject(makeDemoJpeg(i, w, h), demoPhoto(i))
+            runCatching {
+                disk(thumbDir, "$handle.jpg").writeBytes(bytes)
+                disk(previewDir, "$handle.bin").writeBytes(bytes)
+            }
+            val base = name.substring(4, 8).toIntOrNull() ?: 4800
+            val minute = (base - 4800).coerceIn(0, 59)
+            objs.add(
+                CameraObject(
+                    handle = handle,
+                    filename = name,
+                    formatCode = if (kind == ObjectKind.JPEG) 0x3801 else 0,
+                    size = when (kind) {
+                        ObjectKind.JPEG -> 6_800_000L + i * 37_000L
+                        ObjectKind.RAW -> 24_500_000L + i * 91_000L
+                        else -> 48_000_000L
+                    },
+                    width = if (kind == ObjectKind.VIDEO) 1920 else 6000,
+                    height = if (kind == ObjectKind.VIDEO) 1080 else 4000,
+                    captureDate = "20261230T09${minute.toString().padStart(2, '0')}15",
+                    kind = kind
+                )
+            )
+        }
+        return objs
+    }
+
+    private fun makeDemoJpeg(index: Int, w: Int, h: Int): ByteArray {
+        val tops = intArrayOf(
+            0xFF0A84FF.toInt(), 0xFFFF9F0A.toInt(), 0xFF5E5CE6.toInt(), 0xFF1D1D1F.toInt(),
+            0xFFFFD60A.toInt(), 0xFF30B0C7.toInt(), 0xFFFF375F.toInt(), 0xFF34C759.toInt()
+        )
+        val bottoms = intArrayOf(
+            0xFF30D158.toInt(), 0xFFFF375F.toInt(), 0xFF64D2FF.toInt(), 0xFF48484A.toInt(),
+            0xFFFF9F0A.toInt(), 0xFF5E5CE6.toInt(), 0xFF5E5CE6.toInt(), 0xFF0071E3.toInt()
+        )
+        val i = ((index % tops.size) + tops.size) % tops.size
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            tops[i], bottoms[i], Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+        p.shader = null
+        p.color = Color.argb(46, 255, 255, 255)
+        canvas.drawCircle(w * 0.74f, h * 0.32f, w * 0.20f, p)
+        p.color = Color.argb(30, 0, 0, 0)
+        canvas.drawCircle(w * 0.22f, h * 0.82f, w * 0.30f, p)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = w * 0.008f
+        p.color = Color.argb(170, 255, 255, 255)
+        canvas.drawCircle(w * 0.74f, h * 0.32f, w * 0.11f, p)
+        p.style = Paint.Style.FILL
+        p.color = Color.argb(235, 255, 255, 255)
+        canvas.drawCircle(w * 0.74f, h * 0.32f, w * 0.028f, p)
+        val out = java.io.ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    /** Synthetic EXIF for demo shot [index]: plausible exposure values and a rotating flash result. */
+    private fun demoPhoto(index: Int): ExifLite.Photo {
+        val k = ((index % 12) + 12) % 12
+        val focal = doubleArrayOf(18.0, 24.0, 35.0, 50.0, 70.0, 105.0, 140.0)
+        val aperture = doubleArrayOf(3.5, 4.0, 4.5, 5.0, 5.0, 5.6, 5.6)
+        val shutter = doubleArrayOf(1.0 / 500, 1.0 / 250, 1.0 / 125, 1.0 / 60, 1.0 / 1000, 1.0 / 320, 1.0 / 160)
+        val iso = intArrayOf(200, 400, 800, 400, 100, 1600, 3200)
+        val ev = doubleArrayOf(0.0, -0.3, 0.3, 0.0, -0.7, 0.7, 0.0)
+        // 0x000F 已闪光·强制闪光·回光已检测 | 0x0010 未闪光·强制关闭 | 0x005F 已闪光·自动·红眼·回光已检测
+        // 0x0018 未闪光·自动 | 0x0041 已闪光·红眼 | 0x0009 已闪光·强制闪光
+        val flash = intArrayOf(0x000F, 0x0010, 0x005F, 0x0018, 0x0041, 0x0009)
+        return ExifLite.Photo(
+            flash = ExifLite.decodeFlash(flash[k % flash.size]),
+            lensModel = LensCatalog.zoom.name,
+            focalLengthMm = focal[k % focal.size],
+            fNumber = aperture[k % aperture.size],
+            exposureTimeSec = shutter[k % shutter.size],
+            iso = iso[k % iso.size],
+            exposureBiasEv = ev[k % ev.size]
+        )
+    }
+
+    private suspend fun runDemoCapture() {
+        captureBusy = true
+        _capture.value = CaptureState.Busy
+        try {
+            delay(850)
+            val handle = ++demoHandleSeq
+            val bytes = ExifLite.inject(makeDemoJpeg(handle, 1600, 1067), demoPhoto(handle))
+            thumbDir.mkdirs()
+            previewDir.mkdirs()
+            runCatching {
+                disk(previewDir, "$handle.bin").writeBytes(bytes)
+                disk(thumbDir, "$handle.jpg").writeBytes(bytes)
+            }
+            val name = "DSC_${4900 + (handle % 100)}.JPG"
+            val obj = CameraObject(
+                handle = handle,
+                filename = name,
+                formatCode = 0x3801,
+                size = 7_100_000L + (handle % 50) * 1000L,
+                width = 6000,
+                height = 4000,
+                captureDate = "20261230T0945${(handle % 60).toString().padStart(2, '0')}",
+                kind = ObjectKind.JPEG
+            )
+            _objects.value = listOf(obj) + _objects.value
+            _catalog.value = CatalogState.Loaded(_objects.value.size)
+            _capture.value = CaptureState.Captured(obj.handle, obj.filename)
+            log("演示：已拍摄 ${obj.filename}")
+            if (_autoSave.value) enqueueTransfer(listOf(obj))
+        } catch (e: Exception) {
+            _capture.value = CaptureState.Error(e.message ?: "拍摄失败")
+        } finally {
+            captureBusy = false
+        }
+    }
+
+    private suspend fun processDemoTransfer(handle: Int, item: TransferItem) {
+        updateTransfer(handle) {
+            it.copy(state = TransferState.RUNNING, startedAt = System.currentTimeMillis(), error = null, speedBps = 0)
+        }
+        transferRunning = true
+        cancelCurrent = false
+        try {
+            val bytes = runCatching { disk(previewDir, "$handle.bin").readBytes() }.getOrNull()
+            val total = (bytes?.size?.toLong() ?: item.total).coerceAtLeast(1024L)
+            var tgt: MediaSaver.Target? = null
+            if (bytes != null && item.kind != ObjectKind.VIDEO) {
+                val obj = CameraObject(handle, item.filename, 0, bytes.size.toLong(), 0, 0, "", item.kind)
+                tgt = runCatching { MediaSaver.create(appContext, obj) }.getOrNull()
+            }
+            val steps = 22
+            for (i in 1..steps) {
+                delay(75)
+                if (cancelCurrent) {
+                    tgt?.let { MediaSaver.delete(appContext, it) }
+                    updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
+                    return
+                }
+                val done = total * i / steps
+                val speed = 36L * 1024 * 1024 + i.toLong() * 173_000L
+                updateTransfer(handle) { it.copy(transferred = done, total = total, speedBps = speed) }
+            }
+            if (tgt != null && bytes != null) {
+                tgt.stream.write(bytes)
+                MediaSaver.finalize(appContext, tgt)
+                recordSaved(total)
+            }
+            updateTransfer(handle) {
+                it.copy(
+                    state = TransferState.DONE,
+                    transferred = total,
+                    total = total,
+                    speedBps = 0,
+                    savedName = tgt?.displayName,
+                    savedLocation = tgt?.relativePath ?: "演示模式（未写入文件）"
+                )
+            }
+            log("演示：${item.filename} 传输完成")
+        } catch (e: Exception) {
+            updateTransfer(handle) { it.copy(state = TransferState.FAILED, error = e.message ?: "传输失败", speedBps = 0) }
+        } finally {
+            transferRunning = false
+            cancelCurrent = false
+        }
+    }
+
+    // ------------------------------------------------------------------ logging
+
+    private fun log(msg: String) {
+        Log.d(TAG, msg)
+        val line = "${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())}  $msg"
+        synchronized(logLock) {
+            _logs.value = (_logs.value + line).takeLast(80)
+        }
+    }
+
+    /**
+     * NOTE: declared at the very end of the class body on purpose. Kotlin runs property initializers
+     * and `init` blocks in textual order, so starting the workers from here guarantees every channel,
+     * cache and flow declared above is already constructed.
+     */
+    init {
+        registerReceivers()
+        refreshDeviceInternal()
+        appScope.launch { lensPollLoop() }
+        appScope.launch { thumbWorker() }
+        appScope.launch { transferWorker() }
+    }
+
+    companion object {
+        const val TAG = "Tether"
+        const val ACTION_USB_PERMISSION = "com.tether.d7100.USB_PERMISSION"
+        private const val KEY_LAST_LENS = "last_lens_id"
+        private const val KEY_SAVE_MODE = "save_mode"
+        private const val KEY_SAVED_FILES = "saved_total_files"
+        private const val KEY_SAVED_BYTES = "saved_total_bytes"
+        private const val DEMO_FLASH_MODE = 0x8001 // PTP FlashMode: fill flash
+        private const val THUMB_CACHE_BYTES = 24 * 1024 * 1024
+        private const val PREVIEW_CACHE_BYTES = 64 * 1024 * 1024
+        /** Upper bound for the preview cache dir (originals viewed + large thumbs), evicted oldest-first. */
+        private const val PREVIEW_DISK_BYTES = 700L * 1024 * 1024
+        /** Longest edge used when decoding an original for the viewer (6000 px in -> 3000 px out). */
+        private const val FULL_MAX_DIM = 3200
+
+        /** Standard PTP properties polled for the live lens panel. Unsupported ones are dropped at connect time. */
+        private val LENS_PROPS = intArrayOf(
+            Ptp.PROP_FOCAL_LENGTH,
+            Ptp.PROP_FNUMBER,
+            Ptp.PROP_EXPOSURE_TIME,
+            Ptp.PROP_EXPOSURE_INDEX,
+            Ptp.PROP_EXPOSURE_BIAS,
+            Ptp.PROP_EXPOSURE_PROGRAM,
+            Ptp.PROP_BATTERY_LEVEL,
+            Ptp.PROP_FLASH_MODE
+        )
+    }
+}
+
+private fun liveViewStartFailure(code: Int): Pair<String, String?> = when (code) {
+    Ptp.RC_NIKON_INVALID_STATUS, Ptp.RC_NIKON_CHANGE_CAMERA_MODE_FAILED ->
+        "相机当前不允许实时取景" to "请退出回放/菜单，把模式拨盘拨到 P/A/S/M，并半按机身快门唤醒相机后再试"
+    Ptp.RC_OPERATION_NOT_SUPPORTED, Ptp.RC_PARAMETER_NOT_SUPPORTED ->
+        "该机身未提供实时取景命令" to ("响应 0x%04X".format(code))
+    Ptp.RC_ACCESS_DENIED ->
+        "相机拒绝了实时取景请求" to "请确认相机没有停在回放界面，也没有被其他程序占用"
+    Ptp.RC_DEVICE_BUSY ->
+        "相机忙，请稍后再试" to ("响应 0x%04X".format(code))
+    Ptp.RC_NIKON_HARDWARE_ERROR ->
+        "相机报告了硬件错误" to "响应 0xA001（请检查存储卡与电池）"
+    else -> "实时取景启动失败" to ("响应 0x%04X %s".format(code, Ptp.responseName(code)))
+}
+
+private enum class SettingFormat { APERTURE, SHUTTER, ISO, BIAS, METERING, FOCUS_MODE, PROGRAM }
+
+private data class SettingDef(val code: Int, val label: String, val format: SettingFormat)
+
+private val SETTING_DEFS = listOf(
+    SettingDef(Ptp.PROP_FNUMBER, "光圈", SettingFormat.APERTURE),
+    SettingDef(Ptp.PROP_EXPOSURE_TIME, "快门", SettingFormat.SHUTTER),
+    SettingDef(Ptp.PROP_EXPOSURE_INDEX, "ISO", SettingFormat.ISO),
+    SettingDef(Ptp.PROP_EXPOSURE_BIAS, "曝光补偿", SettingFormat.BIAS),
+    SettingDef(Ptp.PROP_EXPOSURE_PROGRAM, "曝光模式", SettingFormat.PROGRAM),
+    SettingDef(Ptp.PROP_METERING_MODE, "测光模式", SettingFormat.METERING),
+    SettingDef(Ptp.PROP_FOCUS_MODE, "对焦模式", SettingFormat.FOCUS_MODE)
+)
+
+private fun formatSettingValue(format: SettingFormat, v: Any?): String {
+    val n = (v as? Number)?.toLong() ?: return v?.toString() ?: "—"
+    return when (format) {
+        SettingFormat.APERTURE -> "f/" + Fmt.trimNumber(n / 100.0, 1)
+        SettingFormat.SHUTTER -> Fmt.shutter(n / 10000.0)
+        SettingFormat.ISO -> "ISO $n"
+        SettingFormat.BIAS -> {
+            val ev = n / 1000.0
+            if (ev > 0) String.format(java.util.Locale.US, "+%.1f EV", ev)
+            else String.format(java.util.Locale.US, "%.1f EV", ev)
+        }
+        SettingFormat.PROGRAM -> when (n.toInt()) {
+            1 -> "M 手动"
+            2 -> "P 程序自动"
+            3 -> "A 光圈优先"
+            4 -> "S 快门优先"
+            else -> "0x%04X".format(n)
+        }
+        SettingFormat.METERING -> when (n.toInt()) {
+            0x0001 -> "平均测光"
+            0x0002 -> "中央重点测光"
+            0x0003 -> "多点测光"
+            0x0004 -> "点测光"
+            0x0005 -> "局部测光"
+            else -> "0x%04X".format(n)
+        }
+        SettingFormat.FOCUS_MODE -> when (n.toInt()) {
+            0x0001 -> "手动对焦 MF"
+            0x0002 -> "自动对焦 AF"
+            else -> "0x%04X".format(n)
+        }
+    }
+}
+
+private fun PtpPropDesc.toSetting(def: SettingDef): CameraSetting {
+    val cur = currentValue
+    val opts = enumValues?.map { v ->
+        SettingOption(value = v, label = formatSettingValue(def.format, v), selected = v == cur)
+    }.orEmpty()
+    return CameraSetting(
+        code = def.code,
+        label = def.label,
+        valueText = formatSettingValue(def.format, cur),
+        rawValue = cur,
+        options = opts,
+        // PTP GetSet 0 = writable; the picker is offered only when the body enumerates the options
+        editable = writable && opts.size > 1 && cur != null
+    )
+}
