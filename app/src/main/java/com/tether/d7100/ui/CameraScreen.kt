@@ -778,9 +778,9 @@ private fun ParamTile(label: String, value: String, modifier: Modifier = Modifie
 }
 
 /**
- * Realistic aperture dial: a 7-blade iris whose polygonal opening closes as the f-number grows
- * (f/1.8 wide open … f/22 a tiny hole). The blades are drawn as overlapping half-planes rotated
- * around the centre, which is exactly how a mechanical iris produces its pinwheel pattern.
+ * Aperture gauge: keeps the original 270° ring (f/1.8…f/22 tick marks, blue progress arc and
+ * blue knob riding it) and adds a flat grey fan-blade iris inside the ring, drawn like a
+ * mechanical aperture diagram — the heptagonal opening closes as the f-number grows.
  */
 @Composable
 private fun ApertureDial(
@@ -789,9 +789,9 @@ private fun ApertureDial(
     modifier: Modifier = Modifier
 ) {
     val stops = remember { doubleArrayOf(1.8, 2.8, 4.0, 5.6, 8.0, 11.0, 16.0, 22.0) }
-    val targetOpen = remember(fNumber) {
+    val target = remember(fNumber) {
         val f = fNumber?.takeIf { it > 0.0 } ?: return@remember -1f
-        val frac = when {
+        when {
             f <= stops.first() -> 0f
             f >= stops.last() -> 1f
             else -> {
@@ -803,107 +803,142 @@ private fun ApertureDial(
                 (idx + local) / (stops.size - 1)
             }
         }
-        1f - frac // small f-number = wide open
     }
-    val hasValue = targetOpen >= 0f
+    val hasValue = target >= 0f
+    val fraction by animateFloatAsState(
+        targetValue = if (hasValue) target else 0f,
+        animationSpec = spring(dampingRatio = 0.70f, stiffness = 240f),
+        label = "apertureDial"
+    )
     val open by animateFloatAsState(
-        targetValue = if (hasValue) targetOpen else 0.62f,
+        targetValue = if (hasValue) 1f - target else 0.62f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 190f),
         label = "apertureIris"
     )
 
     Box(
-        modifier = modifier.size(width = 112.dp, height = 132.dp),
+        modifier = modifier.size(width = 118.dp, height = 140.dp),
         contentAlignment = Alignment.TopCenter
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val cx = size.width / 2f
-            val cy = 46.dp.toPx()
-            val R = 40.dp.toPx()
-            val center = Offset(cx, cy)
-            val blades = 7
+            val center = Offset(size.width / 2f, 48.dp.toPx())
+            val stroke = 7.5.dp.toPx()
+            val r = 43.dp.toPx()
+            val start = 135f
+            val sweep = 270f
+            val arcTopLeft = Offset(center.x - r, center.y - r)
+            val arcSize = Size(r * 2f, r * 2f)
 
-            // soft bezel + dark barrel interior
-            drawCircle(color = Color(0xFFDDE0E8), radius = R + 5.dp.toPx(), center = center)
-            drawCircle(color = Color(0xFFF7F8FB), radius = R + 3.6.dp.toPx(), center = center)
-            drawCircle(color = Color(0xFF121418), radius = R, center = center)
-
-            // opening: apothem of the blade polygon, shrinks as the lens stops down
-            val apothem = R * (0.10f + 0.74f * open)
-            val circleClip = Path().apply {
-                addOval(androidx.compose.ui.geometry.Rect(center, R))
+            // ---- original gauge: track, active arc, f-stop ticks, knob
+            drawArc(
+                color = Color(0xFFE5E7ED),
+                startAngle = start,
+                sweepAngle = sweep,
+                useCenter = false,
+                topLeft = arcTopLeft,
+                size = arcSize,
+                style = Stroke(width = stroke, cap = StrokeCap.Round)
+            )
+            if (hasValue && fraction > 0.002f) {
+                drawArc(
+                    color = Blue,
+                    startAngle = start,
+                    sweepAngle = sweep * fraction,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round)
+                )
             }
-            clipPath(circleClip) {
-                val step = 360f / blades
-                val h = sqrt((R * R - apothem * apothem).coerceAtLeast(0f))
+            val tickColor = Sub.copy(alpha = 0.38f)
+            val tickStroke = 1.6.dp.toPx()
+            for (i in stops.indices) {
+                val t = i / (stops.size - 1f)
+                val rad = Math.toRadians((start + sweep * t).toDouble())
+                val cosA = cos(rad).toFloat()
+                val sinA = sin(rad).toFloat()
+                val r0 = 49.5.dp.toPx()
+                val r1 = 54.5.dp.toPx()
+                drawLine(
+                    color = tickColor,
+                    start = Offset(center.x + cosA * r0, center.y + sinA * r0),
+                    end = Offset(center.x + cosA * r1, center.y + sinA * r1),
+                    strokeWidth = tickStroke,
+                    cap = StrokeCap.Round
+                )
+            }
+            if (hasValue) {
+                val rad = Math.toRadians((start + sweep * fraction).toDouble())
+                val pos = Offset(
+                    center.x + cos(rad).toFloat() * r,
+                    center.y + sin(rad).toFloat() * r
+                )
+                val knob = 8.dp.toPx()
+                drawCircle(color = Color.White, radius = knob, center = pos)
+                drawCircle(color = Blue, radius = knob, center = pos, style = Stroke(width = 2.4.dp.toPx()))
+                drawCircle(color = Blue, radius = 2.6.dp.toPx(), center = pos)
+            }
+
+            // ---- flat grey fan-blade iris inside the ring
+            val irisR = 31.dp.toPx()
+            val blades = 7
+            val step = 360f / blades
+            val apothem = irisR * (0.10f + 0.74f * open)
+            val irisClip = Path().apply { addOval(androidx.compose.ui.geometry.Rect(center, irisR)) }
+            clipPath(irisClip) {
+                drawCircle(color = Color(0xFFB7BBC3), radius = irisR, center = center)
+                val h = sqrt((irisR * irisR - apothem * apothem).coerceAtLeast(0f))
                 for (k in 0 until blades) {
                     rotate(degrees = k * step, pivot = center) {
                         val path = Path().apply {
-                            moveTo(cx + apothem, cy - h)
-                            lineTo(cx + R + 1f, cy - R)
-                            lineTo(cx + R + 1f, cy + R)
-                            lineTo(cx + apothem, cy + h)
+                            moveTo(center.x + apothem, center.y - h)
+                            lineTo(center.x + irisR + 1f, center.y - irisR)
+                            lineTo(center.x + irisR + 1f, center.y + irisR)
+                            lineTo(center.x + apothem, center.y + h)
                             close()
                         }
                         drawPath(
                             path = path,
-                            color = if (k % 2 == 0) Color(0xFF49505D) else Color(0xFF383E49)
+                            color = if (k % 2 == 0) Color(0xFFBFC3CB) else Color(0xFFAEB2BA)
                         )
-                        // bright bevel along the blade edge, plus a lighter inner streak
+                        // diagram-like blade edges: dark seam with a thin light bevel beside it
                         drawLine(
-                            color = Color.White.copy(alpha = 0.24f),
-                            start = Offset(cx + apothem, cy - h),
-                            end = Offset(cx + apothem, cy + h),
-                            strokeWidth = 1.3.dp.toPx()
+                            color = Color(0xFF7D828C).copy(alpha = 0.80f),
+                            start = Offset(center.x + apothem, center.y - h),
+                            end = Offset(center.x + apothem, center.y + h),
+                            strokeWidth = 1.1.dp.toPx()
                         )
                         drawLine(
-                            color = Color.Black.copy(alpha = 0.35f),
-                            start = Offset(cx + apothem + 2.dp.toPx(), cy - h),
-                            end = Offset(cx + apothem + 2.dp.toPx(), cy + h),
-                            strokeWidth = 1.6.dp.toPx()
+                            color = Color.White.copy(alpha = 0.55f),
+                            start = Offset(center.x + apothem + 1.2.dp.toPx(), center.y - h),
+                            end = Offset(center.x + apothem + 1.2.dp.toPx(), center.y + h),
+                            strokeWidth = 0.8.dp.toPx()
                         )
                     }
                 }
-                // deep dark interior seen through the opening
+                // the open hole shows the card through the blades
                 val hole = Path().apply {
                     val vertexR = apothem / cos(Math.PI / blades).toFloat()
                     for (k in 0 until blades) {
                         val a = Math.toRadians((k * step - 90f + step / 2f).toDouble())
-                        val x = cx + cos(a).toFloat() * vertexR
-                        val y = cy + sin(a).toFloat() * vertexR
+                        val x = center.x + cos(a).toFloat() * vertexR
+                        val y = center.y + sin(a).toFloat() * vertexR
                         if (k == 0) moveTo(x, y) else lineTo(x, y)
                     }
                     close()
                 }
-                drawPath(hole, color = Color(0xFF040507))
+                drawPath(hole, color = Color.White)
                 drawPath(
                     hole,
-                    color = Color(0xFF7FB2FF).copy(alpha = 0.22f),
-                    style = Stroke(width = 1.3.dp.toPx())
-                )
-                // depth: darken the outer rim of the barrel
-                drawCircle(
-                    brush = androidx.compose.ui.graphics.Brush.radialGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color.Black.copy(alpha = 0.42f)
-                        ),
-                        center = center,
-                        radius = R
-                    ),
-                    radius = R,
-                    center = center
+                    color = Color(0xFF8B909A).copy(alpha = 0.85f),
+                    style = Stroke(width = 1.dp.toPx())
                 )
             }
-            // glassy highlight over the top-left of the barrel
-            drawArc(
-                color = Color.White.copy(alpha = 0.10f),
-                startAngle = 205f,
-                sweepAngle = 70f,
-                useCenter = false,
-                topLeft = Offset(cx - R * 0.86f, cy - R * 0.86f),
-                size = Size(R * 1.72f, R * 1.72f),
-                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round)
+            drawCircle(
+                color = Color(0xFFC7CBD3),
+                radius = irisR,
+                center = center,
+                style = Stroke(width = 1.dp.toPx())
             )
         }
         Column(
