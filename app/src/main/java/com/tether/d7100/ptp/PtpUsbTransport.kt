@@ -231,7 +231,9 @@ class PtpUsbTransport(
         rxLen = 0
         val buf = ByteArray(CHUNK)
         var rounds = 0
-        while (rounds++ < 64) {
+        // A half-read GetObject can leave a whole frame (several MB) in the IN pipe; keep
+        // swallowing until the endpoint goes quiet (a NAK/timeout ends the loop).
+        while (rounds++ < 1024) {
             val n = try {
                 conn.bulkTransfer(ep, buf, 0, buf.size, timeoutMs)
             } catch (_: Throwable) {

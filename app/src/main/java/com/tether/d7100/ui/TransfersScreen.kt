@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Icon
@@ -61,6 +62,10 @@ fun TransfersScreen(
     transfers: List<TransferItem>,
     savedTotals: SavedTotals,
     onCancel: (Int) -> Unit,
+    onRetry: (Int) -> Unit,
+    onRetryAll: () -> Unit,
+    onDismiss: (Int) -> Unit,
+    onClearFailed: () -> Unit,
     onClearFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -165,10 +170,22 @@ fun TransfersScreen(
 
             if (failed.isNotEmpty()) {
                 item(key = "h-failed") {
-                    SectionHeader("需要处理", "${failed.size} 个失败")
+                    SectionHeader(
+                        title = "需要处理",
+                        meta = "${failed.size} 个失败",
+                        actionText = "全部重试",
+                        onAction = onRetryAll,
+                        secondaryActionText = "清除",
+                        onSecondaryAction = onClearFailed
+                    )
                 }
                 items(failed, key = { "f-${it.handle}" }) { item ->
-                    TransferCard(item = item, onCancel = onCancel)
+                    TransferCard(
+                        item = item,
+                        onCancel = onCancel,
+                        onRetry = onRetry,
+                        onDismiss = onDismiss
+                    )
                 }
             }
 
@@ -573,7 +590,9 @@ private fun SectionHeader(
     title: String,
     meta: String,
     actionText: String? = null,
-    onAction: (() -> Unit)? = null
+    onAction: (() -> Unit)? = null,
+    secondaryActionText: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
@@ -590,7 +609,7 @@ private fun SectionHeader(
         )
         Text(text = meta, fontSize = 12.sp, color = Sub)
         if (actionText != null && onAction != null) {
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = actionText,
                 fontSize = 12.5.sp,
@@ -602,6 +621,19 @@ private fun SectionHeader(
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             )
         }
+        if (secondaryActionText != null && onSecondaryAction != null) {
+            Spacer(Modifier.width(2.dp))
+            Text(
+                text = secondaryActionText,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = Sub,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable { onSecondaryAction() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
     }
 }
 
@@ -610,7 +642,12 @@ private fun SectionHeader(
 // =============================================================================================
 
 @Composable
-private fun TransferCard(item: TransferItem, onCancel: (Int) -> Unit) {
+private fun TransferCard(
+    item: TransferItem,
+    onCancel: (Int) -> Unit,
+    onRetry: (Int) -> Unit = {},
+    onDismiss: (Int) -> Unit = {}
+) {
     TetherCard(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(16.dp)
@@ -660,12 +697,41 @@ private fun TransferCard(item: TransferItem, onCancel: (Int) -> Unit) {
                     modifier = Modifier.size(24.dp)
                 )
 
-                TransferState.FAILED -> Icon(
-                    imageVector = Icons.Rounded.ErrorOutline,
-                    contentDescription = "失败",
-                    tint = Red,
-                    modifier = Modifier.size(22.dp)
-                )
+                TransferState.FAILED -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Pressable(onClick = { onRetry(item.handle) }, scaleDown = 0.92f) {
+                        Row(
+                            modifier = Modifier
+                                .background(Blue.copy(alpha = 0.12f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = Blue,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "重试",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Blue
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    CircleIconButton(
+                        icon = Icons.Rounded.Close,
+                        onClick = { onDismiss(item.handle) },
+                        contentDescription = "移除记录",
+                        size = 30.dp,
+                        iconSize = 15.dp,
+                        bg = Field,
+                        tint = Sub,
+                        bordered = false
+                    )
+                }
 
                 TransferState.CANCELLED -> Icon(
                     imageVector = Icons.Rounded.Close,

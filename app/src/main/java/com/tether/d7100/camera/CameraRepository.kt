@@ -466,7 +466,9 @@ class CameraRepository(context: Context) {
             if (_connection.value !is ConnectionState.Connected) continue
             if (!propDescriptorsLoaded) continue
             if (propTypes.isEmpty()) continue
-            if (heavyIo || captureBusy) continue
+            // live view owns the PTP session almost continuously; polling here would steal
+            // frame slots and make the finder stutter
+            if (heavyIo || captureBusy || liveViewActive) continue
             try {
                 _lens.value = applyLensTracking(pollLens(s))
             } catch (e: Exception) {
@@ -486,7 +488,8 @@ class CameraRepository(context: Context) {
             val v = runCatching { s.getDevicePropValue(code, type) }.getOrNull() ?: continue
             val num = v as? Number
             st = when (code) {
-                Ptp.PROP_FOCAL_LENGTH -> st.copy(focalLengthMm = num?.toDouble())
+                // D7100 reports 0x5008 in 0.01 mm units (18 mm -> 1800); internal unit is mm
+                Ptp.PROP_FOCAL_LENGTH -> st.copy(focalLengthMm = num?.toDouble()?.div(100.0))
                 Ptp.PROP_FNUMBER -> st.copy(fNumber = num?.toDouble()?.div(100.0))
                 Ptp.PROP_EXPOSURE_TIME -> st.copy(exposureTimeSec = num?.toDouble()?.div(10000.0))
                 Ptp.PROP_EXPOSURE_INDEX -> st.copy(iso = num?.toInt())
@@ -516,18 +519,18 @@ class CameraRepository(context: Context) {
         }
         val s = session ?: return
         if (_connection.value !is ConnectionState.Connected) return
-        val supported = _deviceInfo.value?.properties ?: emptySet()
         settingDescs.clear()
         val out = ArrayList<CameraSetting>()
         for (def in SETTING_DEFS) {
-            if (supported.isNotEmpty() && def.code !in supported) continue
+            // Ask for the descriptor directly instead of trusting DeviceInfo.properties: Nikon
+            // bodies often omit standard properties there while answering GetDevicePropDesc fine.
             val desc = runCatching { s.getDevicePropDesc(def.code) }.getOrNull() ?: continue
             if (desc.dataType == 0) continue
             settingDescs[def.code] = desc
             out.add(desc.toSetting(def))
         }
         _cameraSettings.value = out
-        log("机身设置：读取到 ${out.size} 项")
+        log("机身设置：读取到 ${out.size} 项：" + out.joinToString("，") { "${it.label}=${it.valueText}${if (it.editable) "（可调）" else ""}" })
     }
 
     fun refreshCameraSettings() {
@@ -556,7 +559,7 @@ class CameraRepository(context: Context) {
                     options = st.options.map { it.copy(selected = it.value == newValue) }
                 )
             }
-            applyDemoSettingToLens(code, newValue)
+            applySettingToLens(code, newValue)
             _cameraSettings.value = demoSettings
             return@withContext Result.success(optLabel)
         }
@@ -570,6 +573,8 @@ class CameraRepository(context: Context) {
                 val msg = when (r.code) {
                     Ptp.RC_ACCESS_DENIED -> "机身拒绝修改（当前拍摄模式或机身开关不允许）"
                     Ptp.RC_DEVICE_BUSY -> "相机忙，请稍后再试"
+                    Ptp.RC_NIKON_INVALID_STATUS -> "当前相机状态不允许修改该项"
+                    Ptp.RC_PARAMETER_NOT_SUPPORTED -> "机身不接受这个值"
                     else -> "机身未接受：${Ptp.responseName(r.code)}"
                 }
                 return@withContext Result.failure(Exception(msg))
@@ -579,27 +584,30 @@ class CameraRepository(context: Context) {
                 settingDescs[code] = fresh
                 val updated = fresh.toSetting(def)
                 _cameraSettings.value = _cameraSettings.value.map { if (it.code == code) updated else it }
+                applySettingToLens(code, fresh.currentValue)
                 log("已设置 ${def.label} → ${updated.valueText}")
                 return@withContext Result.success(updated.valueText)
             }
+            applySettingToLens(code, newValue)
             val txt = formatSettingValue(def.format, newValue)
             log("已设置 ${def.label} → $txt")
             Result.success(txt)
         } catch (e: Exception) {
             log("设置 ${def.label} 异常：${e.message}")
-            Result.failure(Exception("写入失败：${e.message}"))
+            Result.failure(Exception("写入失败：${e.message ?: "请重试"}"))
         }
     }
 
-    private fun applyDemoSettingToLens(code: Int, newValue: Any?) {
-        val n = (newValue as? Number)?.toInt() ?: return
+    /** Mirrors a written exposure property into [LensState] so the cards update immediately. */
+    private fun applySettingToLens(code: Int, newValue: Any?) {
+        val n = (newValue as? Number) ?: return
         val cur = _lens.value
         _lens.value = when (code) {
-            Ptp.PROP_FNUMBER -> cur.copy(fNumber = n / 100.0)
-            Ptp.PROP_EXPOSURE_TIME -> cur.copy(exposureTimeSec = n / 10000.0)
-            Ptp.PROP_EXPOSURE_INDEX -> cur.copy(iso = n)
-            Ptp.PROP_EXPOSURE_BIAS -> cur.copy(exposureBiasEv = n / 1000.0)
-            Ptp.PROP_EXPOSURE_PROGRAM -> cur.copy(exposureProgram = n)
+            Ptp.PROP_FNUMBER -> cur.copy(fNumber = n.toDouble() / 100.0)
+            Ptp.PROP_EXPOSURE_TIME -> cur.copy(exposureTimeSec = n.toDouble() / 10000.0)
+            Ptp.PROP_EXPOSURE_INDEX -> cur.copy(iso = n.toInt())
+            Ptp.PROP_EXPOSURE_BIAS -> cur.copy(exposureBiasEv = n.toDouble() / 1000.0)
+            Ptp.PROP_EXPOSURE_PROGRAM -> cur.copy(exposureProgram = n.toInt())
             else -> cur
         }
     }
@@ -727,32 +735,78 @@ class CameraRepository(context: Context) {
 
     private var catalogJob: Job? = null
 
-    fun refreshCatalog() {
-        launchCatalog()
+    @Volatile
+    private var catalogRerun = false
+
+    @Volatile
+    private var lastAutoCatalogAt = 0L
+
+    /** Kick-off scan right after the PTP session opens (the first pass reads all metadata once). */
+    private fun launchCatalog() {
+        if (demoMode) return
+        requestCatalogRefresh(quiet = false)
     }
 
-    private fun launchCatalog() {
-        if (catalogJob?.isActive == true) return
-        catalogJob = appScope.launch {
-            if (demoMode) {
+    /** Manual pull-to-refresh: handle-diff only, new files' metadata is read one by one. */
+    fun refreshCatalog() {
+        requestCatalogRefresh(quiet = false)
+    }
+
+    /**
+     * Called periodically while the library is visible. Only GetObjectHandles is sent (one small
+     * command); metadata is fetched solely for handles that appeared since last time, so old
+     * photos are never re-read from the card. Skipped while the camera is busy (transfer, live
+     * view, capture, original download) so it can never steal the session from active work.
+     */
+    fun autoRefreshCatalog() {
+        if (demoMode) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAutoCatalogAt < 3500L) return
+        lastAutoCatalogAt = now
+        val c = _catalog.value
+        if (c is CatalogState.Loading || c is CatalogState.Idle) return
+        if (_objects.value.isEmpty()) return
+        if (heavyIo || captureBusy || liveViewActive) return
+        if (_connection.value !is ConnectionState.Connected || session == null) return
+        requestCatalogRefresh(quiet = true)
+    }
+
+    private fun requestCatalogRefresh(quiet: Boolean) {
+        if (demoMode) {
+            if (quiet || catalogJob?.isActive == true) return
+            catalogJob = appScope.launch {
                 // simulated re-read so pull-to-refresh shows its loading state on emulators
                 _catalog.value = CatalogState.Loading(0, _objects.value.size)
                 delay(900)
                 _catalog.value = CatalogState.Loaded(_objects.value.size)
                 log("演示：目录刷新完成，共 ${_objects.value.size} 个文件")
-                return@launch
             }
-            val s = session ?: return@launch
-            if (_connection.value !is ConnectionState.Connected) return@launch
-            _catalog.value = CatalogState.Loading(0, 0)
-            try {
-                waitForHeavyIo()
-                if (session !== s) return@launch
-                val handles = s.getObjectHandles(storageId)
+            return
+        }
+        if (catalogJob?.isActive == true) {
+            catalogRerun = true
+            return
+        }
+        catalogJob = appScope.launch {
+            do {
+                catalogRerun = false
+                runCatalogPass(quiet)
+            } while (catalogRerun && _connection.value is ConnectionState.Connected)
+        }
+    }
+
+    private suspend fun runCatalogPass(quiet: Boolean) {
+        val s = session ?: return
+        if (_connection.value !is ConnectionState.Connected) return
+        try {
+            if (!quiet) _catalog.value = CatalogState.Loading(0, 0)
+            waitForHeavyIo()
+            if (session !== s) return
+            val handles = s.getObjectHandles(storageId)
+            val existing = _objects.value
+            if (existing.isEmpty()) {
+                // first pass after connecting: read metadata progressively, newest handles first
                 _catalog.value = CatalogState.Loading(0, handles.size)
-                // Newest first: handles grow with capture order, so walking them downward lets the
-                // grid fill from the top immediately and keeps already-shown items in place while
-                // the scan continues (previously everything appeared only after the last handle).
                 val ordered = handles.sortedDescending()
                 val out = ArrayList<CameraObject>(ordered.size)
                 var done = 0
@@ -760,11 +814,10 @@ class CameraRepository(context: Context) {
                 for (h in ordered) {
                     if (heavyIo) {
                         waitForHeavyIo()
-                        if (session !== s || _connection.value !is ConnectionState.Connected) return@launch
+                        if (session !== s || _connection.value !is ConnectionState.Connected) return
                     }
                     try {
-                        val oi = s.getObjectInfo(h)
-                        oi.toCameraObject()?.let { out.add(it) }
+                        s.getObjectInfo(h).toCameraObject()?.let { out.add(it) }
                     } catch (_: PtpException) {
                         // object disappeared or is unreadable: skip it
                     }
@@ -781,11 +834,42 @@ class CameraRepository(context: Context) {
                 _catalog.value = CatalogState.Loaded(out.size)
                 log("目录读取完成，共 ${out.size} 个文件")
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
-            } catch (e: Exception) {
-                log("读取目录失败：${e.message}")
-                if (_connection.value is ConnectionState.Connected) {
-                    _catalog.value = CatalogState.Error(e.message ?: "读取目录失败")
+            } else {
+                // incremental: the handle list is the only card access; metadata is fetched only
+                // for handles that appeared since the last pass, removed handles are dropped.
+                val local = existing.mapTo(HashSet()) { it.handle }
+                val remote = handles.toHashSet()
+                val removed = local.filter { it !in remote }
+                val added = handles.filter { it !in local }.sortedDescending()
+                var fresh = existing.filter { it.handle in remote }
+                var addedObjects = 0
+                for (h in added) {
+                    try {
+                        val obj = s.getObjectInfo(h).toCameraObject()
+                        if (obj != null) {
+                            fresh = listOf(obj) + fresh
+                            addedObjects++
+                        }
+                    } catch (_: PtpException) {
+                    }
                 }
+                if (addedObjects > 0 || removed.isNotEmpty()) {
+                    fresh = fresh.sortedByDescending { it.handle }
+                    _objects.value = fresh
+                    log("增量刷新：新增 $addedObjects，移除 ${removed.size}，当前 ${fresh.size} 个文件")
+                    runCatching { _storage.value = s.getStorageInfo(storageId) }
+                }
+                _catalog.value = CatalogState.Loaded(fresh.size)
+                if (!quiet) log("图库刷新完成（检查 ${handles.size} 个句柄）")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("读取目录失败：${e.message}")
+            if (!quiet && _connection.value is ConnectionState.Connected) {
+                _catalog.value = CatalogState.Error(e.message ?: "读取目录失败")
+            } else if (_catalog.value is CatalogState.Loading) {
+                _catalog.value = CatalogState.Loaded(_objects.value.size)
             }
         }
     }
@@ -979,32 +1063,55 @@ class CameraRepository(context: Context) {
     suspend fun loadFullPreview(obj: CameraObject, onProgress: (Float) -> Unit): ImageBitmap? {
         if (obj.kind == ObjectKind.VIDEO) return loadThumb(obj.handle)
         fullMemory.get(obj.handle)?.let { return it }
+        // demo shots are synthetic full-size JPEGs: the cached stand-in is already the best copy
+        if (demoMode) return loadHiThumb(obj, allowFetch = false)
         return withContext(Dispatchers.IO) {
             fullMemory.get(obj.handle)?.let { return@withContext it }
             val f = disk(previewDir, "${obj.handle}.bin")
-            if (!f.exists() || f.length() == 0L) {
-                if (demoMode) return@withContext null
-                val s = session ?: return@withContext null
-                if (_connection.value !is ConnectionState.Connected) return@withContext null
-                previewRunning = true
-                try {
-                    downloadObject(s, obj, f, onProgress)
-                } catch (e: Exception) {
-                    runCatching { f.delete() }
-                    log("原图下载失败：${e.message}")
-                    return@withContext null
-                } finally {
-                    previewRunning = false
+            // a leftover .part from a killed download is never trusted
+            runCatching { disk(previewDir, "${obj.handle}.bin.part").delete() }
+            var attempt = 0
+            while (attempt < 2) {
+                attempt++
+                // 1) download when nothing (valid) is cached yet
+                if (!f.exists() || f.length() == 0L) {
+                    val s = session ?: return@withContext null
+                    if (_connection.value !is ConnectionState.Connected) return@withContext null
+                    previewRunning = true
+                    try {
+                        downloadObject(s, obj, f, onProgress)
+                    } catch (e: CancellationException) {
+                        runCatching { f.delete() }
+                        throw e
+                    } catch (e: Exception) {
+                        runCatching { f.delete() }
+                        log("原图下载失败（第 $attempt 次）：${obj.filename}：${e.message}")
+                        if (attempt >= 2) return@withContext null
+                        // heal a stuck PTP session once, then retry the download
+                        previewRunning = false
+                        runCatching { healSession(s) }
+                        delay(200)
+                        continue
+                    } finally {
+                        previewRunning = false
+                    }
                 }
+                // 2) decode; a corrupt/partial cache file is deleted and fetched again once
+                val bytes = runCatching { f.readBytes() }.getOrNull()
+                val jpeg = bytes?.let {
+                    if (obj.kind == ObjectKind.RAW) runCatching { RawPreview.extractJpeg(it) }.getOrNull() else it
+                }
+                val bmp = jpeg?.let { decodeSampled(it, FULL_MAX_DIM, Bitmap.Config.ARGB_8888) }
+                if (bmp != null) {
+                    val ib = bmp.asImageBitmap()
+                    fullMemory.put(obj.handle, ib)
+                    trimPreviewCache()
+                    return@withContext ib
+                }
+                log("原图解码失败（第 $attempt 次）：${obj.filename}，${if (attempt < 2) "删除缓存后重新下载" else "放弃"}")
+                runCatching { f.delete() }
             }
-            val bytes = runCatching { f.readBytes() }.getOrNull() ?: return@withContext null
-            val jpeg = if (obj.kind == ObjectKind.RAW) runCatching { RawPreview.extractJpeg(bytes) }.getOrNull() else bytes
-            if (jpeg == null) return@withContext null
-            val bmp = decodeSampled(jpeg, FULL_MAX_DIM, Bitmap.Config.ARGB_8888) ?: return@withContext null
-            val ib = bmp.asImageBitmap()
-            fullMemory.put(obj.handle, ib)
-            trimPreviewCache()
-            ib
+            null
         }
     }
 
@@ -1198,11 +1305,16 @@ class CameraRepository(context: Context) {
         if (objs.isEmpty()) return
         var added = false
         mutateTransfers { list ->
-            val activeHandles = list.filter { it.isActive }.map { it.handle }.toSet()
-            val fresh = objs.filter { it.handle !in activeHandles }
+            val handles = objs.map { it.handle }.toSet()
+            // a fresh request for the same photo replaces its stale failed / cancelled row
+            val kept = list.filterNot {
+                it.handle in handles && (it.state == TransferState.FAILED || it.state == TransferState.CANCELLED)
+            }
+            val activeHandles = kept.filter { it.isActive }.map { it.handle }.toSet()
+            val fresh = objs.filter { it.handle !in activeHandles && kept.none { k -> k.handle == it.handle && k.state == TransferState.DONE } }
                 .map { TransferItem(handle = it.handle, filename = it.filename, kind = it.kind, total = it.size) }
             if (fresh.isNotEmpty()) added = true
-            list + fresh
+            kept + fresh
         }
         if (added) {
             transferSignal.trySend(Unit)
@@ -1228,8 +1340,56 @@ class CameraRepository(context: Context) {
         }
     }
 
+    /** Re-queues one failed (or cancelled) file; the worker picks it up immediately. */
+    fun retryTransfer(handle: Int) {
+        val cur = _transfers.value.firstOrNull { it.handle == handle } ?: return
+        if (cur.state != TransferState.FAILED && cur.state != TransferState.CANCELLED) return
+        updateTransfer(handle) {
+            it.copy(
+                state = TransferState.QUEUED, transferred = 0, speedBps = 0, error = null,
+                startedAt = 0L, savedName = null, savedLocation = null
+            )
+        }
+        kickTransferWorker()
+    }
+
+    fun retryAllFailed() {
+        val failed = _transfers.value.filter { it.state == TransferState.FAILED }
+        if (failed.isEmpty()) return
+        mutateTransfers { list ->
+            list.map {
+                if (it.state == TransferState.FAILED) it.copy(
+                    state = TransferState.QUEUED, transferred = 0, speedBps = 0, error = null,
+                    startedAt = 0L, savedName = null, savedLocation = null
+                ) else it
+            }
+        }
+        kickTransferWorker()
+    }
+
+    /** Dismisses one non-active row (failed / cancelled / done). */
+    fun dismissTransfer(handle: Int) {
+        mutateTransfers { list -> list.filter { it.handle != handle || it.isActive } }
+    }
+
+    fun clearFailedTransfers() {
+        mutateTransfers { list -> list.filter { it.state != TransferState.FAILED } }
+    }
+
+    /** Clears finished rows but keeps failed items so an error is never lost by accident. */
     fun clearFinishedTransfers() {
-        mutateTransfers { list -> list.filter { it.isActive } }
+        mutateTransfers { list ->
+            list.filter { it.state == TransferState.RUNNING || it.state == TransferState.QUEUED || it.state == TransferState.FAILED }
+        }
+    }
+
+    private fun kickTransferWorker() {
+        transferSignal.trySend(Unit)
+        if (_connection.value is ConnectionState.Connected) {
+            runCatching {
+                ContextCompat.startForegroundService(appContext, Intent(appContext, TransferService::class.java))
+            }
+        }
     }
 
     private suspend fun transferWorker() {
@@ -1245,6 +1405,12 @@ class CameraRepository(context: Context) {
         }
     }
 
+    /**
+     * Downloads one queued file. A failed attempt is healed (CloseSession → drain → reopen, then
+     * a full USB re-open if still unresponsive) and retried once automatically, so one bad
+     * transaction cannot poison the rest of the queue. A failure never blocks the worker: the item
+     * becomes FAILED and can be retried or dismissed from the transfer screen.
+     */
     private suspend fun processTransfer(handle: Int) {
         val item = _transfers.value.firstOrNull { it.handle == handle } ?: return
         if (item.state != TransferState.QUEUED) return
@@ -1252,90 +1418,179 @@ class CameraRepository(context: Context) {
             processDemoTransfer(handle, item)
             return
         }
-        val s = session
-        if (s == null) {
-            updateTransfer(handle) { it.copy(state = TransferState.FAILED, error = "相机未连接") }
-            return
-        }
         updateTransfer(handle) {
-            it.copy(state = TransferState.RUNNING, startedAt = System.currentTimeMillis(), error = null, speedBps = 0)
+            it.copy(
+                state = TransferState.RUNNING, startedAt = System.currentTimeMillis(),
+                error = null, speedBps = 0, transferred = 0
+            )
         }
         transferRunning = true
         cancelCurrent = false
-        var target: MediaSaver.Target? = null
-        var aborted = false
+        var lastError: Throwable? = null
         try {
-            val obj = CameraObject(handle, item.filename, 0, item.total, 0, 0, "", item.kind)
-            val tgt = MediaSaver.create(appContext, obj)
-            target = tgt
-            val out = tgt.stream
-            var lastTime = 0L
-            var lastBytes = 0L
-            var speed = 0L
-            try {
-                s.getObject(handle, onProgress = { done, total ->
-                    if (cancelCurrent) throw TransferAbortedException()
-                    val now = System.currentTimeMillis()
-                    if (now - lastTime >= 150 || done == total) {
-                        if (lastTime > 0 && now > lastTime) {
-                            val inst = (done - lastBytes) * 1000L / (now - lastTime)
-                            speed = if (speed == 0L) inst else (speed * 2 + inst) / 3
-                        }
-                        lastTime = now
-                        lastBytes = done
-                        updateTransfer(handle) {
-                            it.copy(
-                                transferred = done,
-                                total = if (total > 0) total else it.total,
-                                speedBps = speed
-                            )
-                        }
-                    }
-                }, sink = { buf, len ->
-                    if (cancelCurrent) throw TransferAbortedException()
-                    out.write(buf, 0, len)
-                })
-            } catch (_: TransferAbortedException) {
-                aborted = true
-            }
-            if (aborted) {
-                MediaSaver.delete(appContext, tgt)
-                updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
-                runCatching { s.recover() }
-                log("已取消传输：${item.filename}")
-                return
-            }
-            MediaSaver.finalize(appContext, tgt)
-            val savedBytes = _transfers.value.firstOrNull { it.handle == handle }?.total ?: item.total
-            recordSaved(savedBytes)
-            updateTransfer(handle) {
-                it.copy(
-                    state = TransferState.DONE,
-                    transferred = it.total,
-                    speedBps = 0,
-                    savedName = tgt.displayName,
-                    savedLocation = tgt.relativePath
-                )
-            }
-            log("已保存 ${item.filename} → ${tgt.relativePath}/${tgt.displayName}")
-            if (_connection.value is ConnectionState.Connected) {
-                runCatching { _storage.value = s.getStorageInfo(storageId) }
-            }
-        } catch (e: Exception) {
-            target?.let { MediaSaver.delete(appContext, it) }
-            runCatching { s.recover() }
-            if (cancelCurrent) {
-                updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
-            } else {
-                log("传输失败 ${item.filename}：${e.message}")
-                updateTransfer(handle) {
-                    it.copy(state = TransferState.FAILED, error = e.message ?: "传输失败", speedBps = 0)
+            for (attempt in 1..2) {
+                val s = session
+                if (s == null || _connection.value !is ConnectionState.Connected) {
+                    lastError = IOException("相机未连接")
+                    break
                 }
+                var target: MediaSaver.Target? = null
+                var aborted = false
+                try {
+                    val obj = CameraObject(handle, item.filename, 0, item.total, 0, 0, "", item.kind)
+                    val tgt = MediaSaver.create(appContext, obj)
+                    target = tgt
+                    val out = tgt.stream
+                    var lastTime = 0L
+                    var lastBytes = 0L
+                    var speed = 0L
+                    try {
+                        s.getObject(handle, onProgress = { done, total ->
+                            if (cancelCurrent) throw TransferAbortedException()
+                            val now = System.currentTimeMillis()
+                            if (now - lastTime >= 150 || done == total) {
+                                if (lastTime > 0 && now > lastTime) {
+                                    val inst = (done - lastBytes) * 1000L / (now - lastTime)
+                                    speed = if (speed == 0L) inst else (speed * 2 + inst) / 3
+                                }
+                                lastTime = now
+                                lastBytes = done
+                                updateTransfer(handle) {
+                                    it.copy(
+                                        transferred = done,
+                                        total = if (total > 0) total else it.total,
+                                        speedBps = speed
+                                    )
+                                }
+                            }
+                        }, sink = { buf, len ->
+                            if (cancelCurrent) throw TransferAbortedException()
+                            out.write(buf, 0, len)
+                        })
+                    } catch (_: TransferAbortedException) {
+                        aborted = true
+                    }
+                    if (aborted) {
+                        MediaSaver.delete(appContext, tgt)
+                        updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
+                        healSession(s)
+                        log("已取消传输：${item.filename}")
+                        return
+                    }
+                    MediaSaver.finalize(appContext, tgt)
+                    val savedBytes = _transfers.value.firstOrNull { it.handle == handle }?.total ?: item.total
+                    recordSaved(savedBytes)
+                    updateTransfer(handle) {
+                        it.copy(
+                            state = TransferState.DONE,
+                            transferred = it.total,
+                            speedBps = 0,
+                            savedName = tgt.displayName,
+                            savedLocation = tgt.relativePath
+                        )
+                    }
+                    log("已保存 ${item.filename} → ${tgt.relativePath}/${tgt.displayName}")
+                    if (_connection.value is ConnectionState.Connected) {
+                        runCatching { _storage.value = s.getStorageInfo(storageId) }
+                    }
+                    return
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    target?.let { MediaSaver.delete(appContext, it) }
+                    lastError = e
+                    if (cancelCurrent) {
+                        updateTransfer(handle) { it.copy(state = TransferState.CANCELLED, error = "已取消", speedBps = 0) }
+                        healSession(s)
+                        return
+                    }
+                    log("传输失败 ${item.filename}（第 $attempt 次）：${e.message}")
+                    if (attempt >= 2) break
+                    log("尝试恢复相机连接后重试 ${item.filename}…")
+                    if (!healSession(s)) {
+                        log("相机会话无法恢复，停止重试 ${item.filename}")
+                        break
+                    }
+                    updateTransfer(handle) {
+                        it.copy(transferred = 0, speedBps = 0, error = null, startedAt = System.currentTimeMillis())
+                    }
+                    delay(250)
+                }
+            }
+            val err = lastError
+            log("传输失败 ${item.filename}：${err?.message}")
+            updateTransfer(handle) {
+                it.copy(state = TransferState.FAILED, error = friendlyTransferError(err), speedBps = 0)
             }
         } finally {
             cancelCurrent = false
             transferRunning = false
         }
+    }
+
+    /** Heals the PTP session after a failed transfer: soft reopen, then full USB re-open if needed. */
+    private fun healSession(s: PtpSession): Boolean {
+        val soft = runCatching { s.recover() }.getOrDefault(false) && probeSession(s)
+        if (soft) {
+            log("已通过重开会话恢复相机连接")
+            return true
+        }
+        log("重开会话未恢复，重建 USB 连接…")
+        return hardRecoverSession()
+    }
+
+    private fun probeSession(s: PtpSession): Boolean = probeSessionWith(s)
+
+    private fun probeSessionWith(s: PtpSession): Boolean = try {
+        s.getStorageInfo(storageId)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Rebuilds the USB transport and PTP session without clearing UI state (object list, transfer
+     * rows). Equivalent to a replug for the endpoints, used when a failed transaction left the
+     * camera refusing commands even after CloseSession.
+     */
+    private fun hardRecoverSession(): Boolean {
+        val d = _device.value ?: return false
+        val oldS = session
+        val oldT = transport
+        session = null
+        transport = null
+        runCatching { oldS?.closeSession() }
+        runCatching { oldT?.close() }
+        for (attempt in 1..2) {
+            try {
+                val t = PtpUsbTransport(usbManager, d)
+                t.open(recover = attempt > 1)
+                val s = PtpSession(t)
+                s.openSession(8000)
+                val info = runCatching { s.getDeviceInfo(6000) }.getOrNull()
+                if (info != null) _deviceInfo.value = info
+                if (!probeSessionWith(s)) {
+                    runCatching { s.closeSession() }
+                    runCatching { t.close() }
+                    throw IOException("会话建立后仍无法读取存储卡信息")
+                }
+                session = s
+                transport = t
+                propTypes.clear()
+                propDescriptorsLoaded = false
+                runCatching { loadPropDescriptors(s) }
+                log("USB 会话已重建（第 $attempt 次）")
+                return true
+            } catch (e: Exception) {
+                log("重建 USB 会话失败（第 $attempt 次）：${e.message}")
+                runCatching { session?.closeSession() }
+                runCatching { transport?.close() }
+                session = null
+                transport = null
+                Thread.sleep(220)
+            }
+        }
+        return false
     }
 
     // ------------------------------------------------------------------ live view (Nikon 0x9201 / 0x9203)
@@ -1485,6 +1740,36 @@ class CameraRepository(context: Context) {
         return CaptureState.Error("拍摄超时，请查看相机状态")
     }
 
+    /**
+     * Decodes one live-view JPEG straight to ARGB_8888 without the extra bounds pass of
+     * [decodeSampled]; when [reuse] has the same dimensions and is mutable it is filled in place,
+     * so a steady 30 fps stream performs zero bitmap allocations.
+     */
+    private fun decodeLiveFrame(jpeg: ByteArray, reuse: Bitmap?): Bitmap? {
+        if (reuse != null && !reuse.isRecycled && reuse.isMutable) {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inMutable = true
+                inBitmap = reuse
+            }
+            try {
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)?.let { return it }
+            } catch (_: Throwable) {
+            }
+        }
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = true
+        }
+        return try {
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private suspend fun runLiveViewSession() = withContext(Dispatchers.IO) {
         val s = session
         if (s == null || _connection.value !is ConnectionState.Connected) {
@@ -1561,9 +1846,15 @@ class CameraRepository(context: Context) {
                 }
             }
 
-            // 5) Frame loop.
-            var lastFrameAt = 0L
-            var emaFps = 0f
+            // 5) Frame loop. Two reused bitmaps eliminate per-frame allocations; the fps value is
+            //    computed from a sliding window of the last 12 timestamps and published at most
+            //    every 500 ms so the UI digits do not flicker every frame.
+            val frameBufs = arrayOfNulls<Bitmap>(2)
+            var frameSlot = 0
+            val frameTimes = LongArray(12)
+            var timeCount = 0
+            var timeHead = 0
+            var lastStatsAt = 0L
             var count = 0
             var notLiveCount = 0
             var ioFailures = 0
@@ -1587,22 +1878,32 @@ class CameraRepository(context: Context) {
                         notLiveCount = 0
                         val jpeg = pkt.payload?.let { LiveViewFrames.extractJpeg(it) }
                         if (jpeg != null) {
-                            val bmp = decodeSampled(jpeg, 1920, Bitmap.Config.ARGB_8888)
+                            val now = SystemClock.elapsedRealtime()
+                            frameTimes[timeHead] = now
+                            timeHead = (timeHead + 1) % frameTimes.size
+                            if (timeCount < frameTimes.size) timeCount++
+                            val windowFps = if (timeCount >= 2) {
+                                val newestIdx = (timeHead - 1 + frameTimes.size) % frameTimes.size
+                                val oldestIdx = if (timeCount < frameTimes.size) 0 else timeHead
+                                val dt = frameTimes[newestIdx] - frameTimes[oldestIdx]
+                                if (dt > 0) (timeCount - 1) * 1000f / dt else 0f
+                            } else 0f
+                            // alternate between two buffers so the UI never draws the one being written
+                            frameSlot = 1 - frameSlot
+                            val reuse = frameBufs[frameSlot]
+                            val bmp = decodeLiveFrame(jpeg, reuse)
                             if (bmp != null) {
-                                val now = SystemClock.elapsedRealtime()
-                                if (lastFrameAt > 0L) {
-                                    val inst = 1000f / (now - lastFrameAt).coerceAtLeast(1L)
-                                    emaFps = if (emaFps == 0f) inst else emaFps * 0.78f + inst * 0.22f
-                                }
-                                lastFrameAt = now
+                                frameBufs[frameSlot] = bmp
                                 count++
                                 val cur = _liveView.value
+                                val publishStats = lastStatsAt == 0L || now - lastStatsAt >= 500L
+                                if (publishStats) lastStatsAt = now
                                 _liveView.value = LiveViewState(
                                     phase = LiveViewPhase.STREAMING,
                                     frame = bmp.asImageBitmap(),
                                     frameWidth = bmp.width,
                                     frameHeight = bmp.height,
-                                    fps = emaFps,
+                                    fps = if (publishStats) windowFps else cur.fps,
                                     frames = count,
                                     focusing = cur.focusing,
                                     focusMessage = cur.focusMessage
@@ -1657,8 +1958,10 @@ class CameraRepository(context: Context) {
             floatArrayOf(0f, 0.62f, 1f),
             Shader.TileMode.CLAMP
         )
-        var emaFps = 0f
-        var lastFrameAt = 0L
+        val frameTimes = LongArray(12)
+        var timeCount = 0
+        var timeHead = 0
+        var lastStatsAt = 0L
         var i = 0
         while (isActive) {
             val t = i * 0.11f
@@ -1693,19 +1996,25 @@ class CameraRepository(context: Context) {
             p.textSize = 23f
             c.drawText("LIVE VIEW · 演示画面", 26f, 45f, p)
             val now = SystemClock.elapsedRealtime()
-            if (lastFrameAt > 0L) {
-                val inst = 1000f / (now - lastFrameAt).coerceAtLeast(1L)
-                emaFps = if (emaFps == 0f) inst else emaFps * 0.78f + inst * 0.22f
-            }
-            lastFrameAt = now
+            frameTimes[timeHead] = now
+            timeHead = (timeHead + 1) % frameTimes.size
+            if (timeCount < frameTimes.size) timeCount++
+            val windowFps = if (timeCount >= 2) {
+                val newestIdx = (timeHead - 1 + frameTimes.size) % frameTimes.size
+                val oldestIdx = if (timeCount < frameTimes.size) 0 else timeHead
+                val dt = frameTimes[newestIdx] - frameTimes[oldestIdx]
+                if (dt > 0) (timeCount - 1) * 1000f / dt else 0f
+            } else 0f
             i++
             val cur = _liveView.value
+            val publishStats = lastStatsAt == 0L || now - lastStatsAt >= 500L
+            if (publishStats) lastStatsAt = now
             _liveView.value = LiveViewState(
                 phase = LiveViewPhase.STREAMING,
                 frame = bmp.asImageBitmap(),
                 frameWidth = w,
                 frameHeight = h,
-                fps = emaFps,
+                fps = if (publishStats) windowFps else cur.fps,
                 frames = i,
                 focusing = cur.focusing,
                 focusMessage = cur.focusMessage
@@ -1804,6 +2113,11 @@ class CameraRepository(context: Context) {
             } finally {
                 captureBusy = false
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
+                // the new file may show up in GetObjectHandles slightly after the shutter returns
+                appScope.launch {
+                    delay(600)
+                    requestCatalogRefresh(quiet = true)
+                }
             }
         }
     }
@@ -2172,6 +2486,17 @@ class CameraRepository(context: Context) {
     }
 }
 
+private fun friendlyTransferError(e: Throwable?): String {
+    val m = e?.message ?: return "传输失败，请重试"
+    return when {
+        "USB 写入失败" in m || "USB 读取" in m ->
+            "相机没有响应（USB 超时），已自动恢复并重试仍失败，可点重试"
+        "传输未正常结束" in m -> "相机中断了传输，可点重试"
+        "读取文件失败" in m -> "相机拒绝读取这个文件，可点重试"
+        else -> m.ifBlank { "传输失败，请重试" }
+    }
+}
+
 private fun liveViewStartFailure(code: Int): Pair<String, String?> = when (code) {
     Ptp.RC_NIKON_INVALID_STATUS, Ptp.RC_NIKON_CHANGE_CAMERA_MODE_FAILED ->
         "相机当前不允许实时取景" to "请退出回放/菜单，把模式拨盘拨到 P/A/S/M，并半按机身快门唤醒相机后再试"
@@ -2234,18 +2559,94 @@ private fun formatSettingValue(format: SettingFormat, v: Any?): String {
     }
 }
 
+private fun sameNumber(a: Any?, b: Any?): Boolean {
+    if (a == null || b == null) return a == b
+    val x = a as? Number ?: return a == b
+    val y = b as? Number ?: return false
+    return Math.abs(x.toDouble() - y.toDouble()) < 1e-6
+}
+
+/** Standard photographic values (raw PTP units) shown when a range-typed property is listed. */
+private fun standardSeries(format: SettingFormat): List<Int> = when (format) {
+    SettingFormat.ISO -> listOf(
+        50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600,
+        2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 25600
+    )
+    SettingFormat.APERTURE -> listOf(
+        120, 140, 160, 180, 200, 220, 250, 280, 320, 350, 400, 450, 500, 560, 630, 710,
+        800, 900, 1000, 1100, 1300, 1400, 1600, 1800, 2000, 2200, 2500, 2900, 3200
+    )
+    SettingFormat.SHUTTER -> listOf(
+        1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 50, 64, 80, 100, 125, 160, 200, 250, 320,
+        400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000,
+        13000, 16000, 20000, 25000, 32000, 40000, 50000, 64000, 80000, 100000, 130000, 160000,
+        200000, 250000, 320000
+    )
+    SettingFormat.PROGRAM -> listOf(1, 2, 3, 4)
+    else -> emptyList()
+}
+
+/** PTP range values are Minimum + n*Step; make sure a candidate sits on that lattice. */
+private fun onLattice(v: Double, range: SettingRange): Boolean {
+    if (range.step <= 0.0) return true
+    val ratio = (v - range.min) / range.step
+    return Math.abs(ratio - Math.round(ratio)) < 0.02
+}
+
+private fun latticeValue(range: SettingRange, k: Int): Int =
+    Math.round(range.min + k * range.step).toInt()
+
 private fun PtpPropDesc.toSetting(def: SettingDef): CameraSetting {
     val cur = currentValue
-    val opts = enumValues?.map { v ->
-        SettingOption(value = v, label = formatSettingValue(def.format, v), selected = v == cur)
-    }.orEmpty()
+    val enumList = enumValues?.filterNotNull()
+    val range = if (enumList.isNullOrEmpty() && formFlag == 1) {
+        val mn = (minValue as? Number)?.toDouble()
+        val mx = (maxValue as? Number)?.toDouble()
+        val st = (stepValue as? Number)?.toDouble()
+        if (mn != null && mx != null && mx > mn) {
+            SettingRange(mn, mx, if (st == null || st <= 0.0) 1.0 else st)
+        } else null
+    } else null
+
+    val rawValues: List<Any> = when {
+        !enumList.isNullOrEmpty() -> enumList.toList()
+        range != null -> {
+            val count = (Math.floor((range.max - range.min) / range.step + 1e-9).toInt() + 1)
+                .coerceAtLeast(0)
+            val series = standardSeries(def.format)
+                .filter { it >= range.min - 1e-6 && it <= range.max + 1e-6 && onLattice(it.toDouble(), range) }
+                .map { it as Any }
+            val list: List<Any> = when {
+                def.format == SettingFormat.BIAS || series.isEmpty() -> when {
+                    count in 1..300 -> (0 until count).map { latticeValue(range, it) as Any }
+                    count > 300 -> (0 until 60).map { i ->
+                        latticeValue(range, (i.toLong() * (count - 1) / 59).toInt()) as Any
+                    }
+                    else -> emptyList()
+                }
+                else -> series
+            }
+            // always include the current value so the selected row is shown even off-series
+            if (cur != null && list.none { sameNumber(it, cur) }) {
+                (list + cur).sortedBy { (it as? Number)?.toDouble() ?: 0.0 }
+            } else list
+        }
+        else -> emptyList()
+    }
+
+    val opts = rawValues.map { v ->
+        SettingOption(value = v, label = formatSettingValue(def.format, v), selected = sameNumber(v, cur))
+    }
+    val editable = writable && cur != null && opts.size > 1
+    // shells without declared options but a writable range still allow step-wise adjustment
+    val stepEditable = writable && cur != null && range != null
     return CameraSetting(
         code = def.code,
         label = def.label,
         valueText = formatSettingValue(def.format, cur),
         rawValue = cur,
         options = opts,
-        // PTP GetSet 0 = writable; the picker is offered only when the body enumerates the options
-        editable = writable && opts.size > 1 && cur != null
+        editable = editable || stepEditable,
+        range = range
     )
 }

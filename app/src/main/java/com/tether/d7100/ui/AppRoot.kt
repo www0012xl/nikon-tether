@@ -181,6 +181,10 @@ fun AppRoot(repo: CameraRepository) {
                                 transfers = transfers,
                                 savedTotals = savedTotals,
                                 onCancel = { h -> repo.cancelTransfer(h) },
+                                onRetry = { h -> repo.retryTransfer(h) },
+                                onRetryAll = { repo.retryAllFailed() },
+                                onDismiss = { h -> repo.dismissTransfer(h) },
+                                onClearFailed = { repo.clearFailedTransfers() },
                                 onClearFinished = { repo.clearFinishedTransfers() }
                             )
                         }

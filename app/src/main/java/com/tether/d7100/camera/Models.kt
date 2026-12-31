@@ -246,16 +246,27 @@ data class TransferItem(
     val isActive: Boolean get() = state == TransferState.QUEUED || state == TransferState.RUNNING
 }
 
+/** Numeric range the body reports for a setting (PTP FormFlag 1). */
+data class SettingRange(val min: Double, val max: Double, val step: Double)
+
 /** One body setting read from a standard PTP device property. */
 data class CameraSetting(
     val code: Int,
     val label: String,
     val valueText: String,
     val rawValue: Any?,
-    /** Choices when the body describes the property as an enumeration; empty = read-only display. */
+    /** Choices when the body describes the property as an enumeration (or a standard series). */
     val options: List<SettingOption> = emptyList(),
-    /** True only when the body marks the property writable AND enumerates the allowed values. */
-    val editable: Boolean = false
+    /** True when the body marks the property writable and it can be changed from the phone. */
+    val editable: Boolean = false,
+    /** Numeric limits for step-wise adjustment; null for enumerated properties. */
+    val range: SettingRange? = null
 )
 
 data class SettingOption(val value: Any?, val label: String, val selected: Boolean)
+
+/** yyyyMMdd of the newest file in the shot, or null when the camera gave no usable date. */
+val ShotGroup.captureDay: String?
+    get() = files.mapNotNull { f ->
+        f.captureDate.filter(Char::isDigit).take(8).takeIf { it.length == 8 }
+    }.maxOrNull()

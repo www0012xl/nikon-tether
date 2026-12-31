@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
@@ -121,6 +122,7 @@ import com.tether.d7100.util.ExifLite
 import com.tether.d7100.util.FilterSpec
 import com.tether.d7100.util.Fmt
 import com.tether.d7100.util.PhotoFilters
+import com.tether.d7100.util.StackBlur
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
@@ -194,7 +196,12 @@ fun ViewerScreen(
                 Image(
                     bitmap = blur,
                     contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.06f
+                            scaleY = 1.06f
+                        },
                     contentScale = ContentScale.Crop
                 )
             } else {
@@ -420,6 +427,8 @@ private fun ViewerPage(
     val isVideo = obj.kind == ObjectKind.VIDEO
     var failed by remember(handle) { mutableStateOf(false) }
     var origLoading by remember(handle) { mutableStateOf(false) }
+    var origFailed by remember(handle) { mutableStateOf(false) }
+    var retryTick by remember(handle) { mutableIntStateOf(0) }
     val progress = remember(handle) { mutableFloatStateOf(0f) }
     var dragY by remember(handle) { mutableFloatStateOf(0f) }
     val scope = rememberCoroutineScope()
@@ -481,7 +490,7 @@ private fun ViewerPage(
     }
 
     // the original (full JPEG / NEF) is fetched only for the page actually on screen
-    LaunchedEffect(handle, isActive) {
+    LaunchedEffect(handle, isActive, retryTick) {
         if (!isActive) return@LaunchedEffect
         if (isVideo) {
             if (videoFile == null) {
@@ -500,10 +509,14 @@ private fun ViewerPage(
         }
         origLoading = true
         failed = false
+        origFailed = false
         progress.floatValue = 0f
         // sharper placeholder first when the large thumb is not cached yet
         if (previews[handle] == null) {
-            repo.loadHiThumb(obj, allowFetch = true)?.let { previews[handle] = it }
+            repo.loadHiThumb(obj, allowFetch = true)?.let { q ->
+                previews[handle] = q
+                makeBlurred(q)?.let { blurs[handle] = it }
+            }
         }
         val full = repo.loadFullPreview(obj) { p -> progress.floatValue = p }
         origLoading = false
@@ -512,6 +525,9 @@ private fun ViewerPage(
             makeBlurred(full)?.let { blurs[handle] = it }
         } else if (previews[handle] == null) {
             failed = true
+        } else {
+            // keep showing the quick preview, but say the original failed and allow a retry
+            origFailed = true
         }
     }
 
@@ -977,6 +993,43 @@ private fun ViewerPage(
                 )
             }
         }
+
+        // the original failed while a quick preview is on screen: tap to fetch it again
+        AnimatedVisibility(
+            visible = !origLoading && origFailed && bmp != null,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 56.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { retryTick++ }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "原图加载失败 · 点按重试",
+                    color = Color.White.copy(alpha = 0.92f),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
     }
 }
 
@@ -1057,17 +1110,28 @@ private fun VideoScrubber(
     )
 }
 
-/** Cheap heavy blur: shrink the bitmap to 24 px wide, then stretch it back up with bilinear filtering. */
+/**
+ * Frosted-glass backdrop: shrink the photo to a small canvas, run a real three-pass box blur
+ * (StackBlur ≈ Gaussian) over the pixels and let bilinear filtering stretch it back to full
+ * screen. The result is a smooth colour field instead of the blocky 24 px mosaic it used to be.
+ */
 private fun makeBlurred(src: ImageBitmap): ImageBitmap? {
     return try {
         val bmp = src.asAndroidBitmap()
         if (bmp.width <= 0 || bmp.height <= 0) return null
-        val w = 24
-        val h = (24f * bmp.height / bmp.width).toInt().coerceAtLeast(1)
+        val long = maxOf(bmp.width, bmp.height)
+        val scale = 200f / long
+        val w = (bmp.width * scale).toInt().coerceIn(24, 200)
+        val h = (bmp.height * scale).toInt().coerceIn(24, 200)
         val small = Bitmap.createScaledBitmap(bmp, w, h, true)
-        val up = Bitmap.createScaledBitmap(small, w * 16, h * 16, true)
-        if (small !== up) small.recycle()
-        up.asImageBitmap()
+        val pixels = IntArray(w * h)
+        small.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (small !== bmp) small.recycle()
+        val radius = (minOf(w, h) / 6).coerceIn(8, 22)
+        val blurred = StackBlur.blur(pixels, w, h, radius)
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(blurred, 0, w, 0, 0, w, h)
+        out.asImageBitmap()
     } catch (_: Throwable) {
         null
     }

@@ -189,30 +189,31 @@ class PtpSession(private val transport: PtpUsbTransport) {
     fun closeSession() = closeSessionQuiet()
 
     /**
-     * Best-effort recovery after an aborted transfer: clear endpoint halts, drain stale bytes,
-     * then re-open the session.
+     * Recovery after an aborted / failed transfer. A half-read GetObject leaves the body with a
+     * pending data phase: it then answers every new command with NAK (write timeout, 0 bytes), so
+     * merely draining the host buffer is not enough. CloseSession aborts the transaction on the
+     * camera; after that endpoint halts are cleared, leftover bytes drained and a fresh session is
+     * opened with TransactionID 0.
      */
     fun recover(): Boolean {
         synchronized(lock) {
-            try {
-                transport.resetEndpoints()
-                transport.drainInput()
-            } catch (_: Throwable) {
-            }
+            runCatching { cmdPacket(Ptp.OP_CLOSE_SESSION, IntArray(0), 1500) }
             sessionOpen = false
+            runCatching { transport.resetEndpoints() }
+            runCatching { transport.drainInput(40) }
             txId = 0
             for (attempt in 0 until 2) {
                 try {
-                    val r = cmdPacket(Ptp.OP_OPEN_SESSION, intArrayOf(1), 5000, fixedTxId = 0)
+                    val r = cmdPacket(Ptp.OP_OPEN_SESSION, intArrayOf(1), 6000, fixedTxId = 0)
                     if (r.code == Ptp.RC_OK || r.code == Ptp.RC_SESSION_ALREADY_OPEN) {
                         sessionOpen = true
                         return true
                     }
                 } catch (_: Throwable) {
-                    transport.resetEndpoints()
-                    transport.drainInput()
                 }
-                Thread.sleep(200)
+                runCatching { transport.resetEndpoints() }
+                runCatching { transport.drainInput(40) }
+                Thread.sleep(180)
             }
             return false
         }

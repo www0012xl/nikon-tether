@@ -92,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.tether.d7100.camera.CameraObject
 import com.tether.d7100.camera.CameraRepository
@@ -101,12 +102,20 @@ import com.tether.d7100.camera.ShotGroup
 import com.tether.d7100.camera.groupObjects
 import com.tether.d7100.camera.objectsForSave
 import com.tether.d7100.util.Fmt
+import com.tether.d7100.util.GallerySection
+import com.tether.d7100.util.gallerySections
 
 private enum class LibFilter(val label: String) {
     ALL("全部"),
     JPG("JPG"),
     RAW("RAW"),
     VIDEO("视频")
+}
+
+/** How the library grid is sectioned: one heading per shooting day, or per month. */
+private enum class GroupMode(val label: String) {
+    DAY("按日"),
+    MONTH("按月")
 }
 
 @Composable
@@ -119,7 +128,18 @@ fun LibraryScreen(
     repo: CameraRepository
 ) {
     var filter by rememberSaveable { mutableStateOf(LibFilter.ALL) }
+    var groupMode by rememberSaveable { mutableStateOf(GroupMode.DAY) }
     var selectedKeys by remember { mutableStateOf(setOf<String>()) }
+
+    // quiet incremental catalog check while the library is visible: only GetObjectHandles is
+    // sent every few seconds; metadata is fetched solely for files that are actually new.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1500)
+            repo.autoRefreshCatalog()
+            delay(3500)
+        }
+    }
 
     val groups = remember(objects) { groupObjects(objects) }
 
@@ -212,6 +232,21 @@ fun LibraryScreen(
                         onClick = { filter = f }
                     )
                 }
+                // date grouping switch: headings per day or per month
+                Box(
+                    Modifier
+                        .padding(horizontal = 4.dp)
+                        .width(1.dp)
+                        .height(22.dp)
+                        .background(Hair)
+                )
+                GroupMode.entries.forEach { m ->
+                    ModeChip(
+                        label = m.label,
+                        selected = m == groupMode,
+                        onClick = { groupMode = m }
+                    )
+                }
             }
 
             Spacer(Modifier.height(8.dp))
@@ -277,9 +312,10 @@ fun LibraryScreen(
                         )
                     }
 
-                        else -> key(filter) {
+                        else -> key(filter, groupMode) {
                             GroupGrid(
                                 groups = filtered,
+                                mode = groupMode,
                                 selectedKeys = selectedKeys,
                                 hiEnabled = catalog !is CatalogState.Loading,
                                 onOpen = { g -> onOpenViewer(filtered, filtered.indexOf(g).coerceAtLeast(0)) },
@@ -612,6 +648,7 @@ private const val LIB_PAGE_SIZE = 18 // 6 rows of 3
 @Composable
 private fun GroupGrid(
     groups: List<ShotGroup>,
+    mode: GroupMode,
     selectedKeys: Set<String>,
     hiEnabled: Boolean,
     onOpen: (ShotGroup) -> Unit,
@@ -619,6 +656,7 @@ private fun GroupGrid(
     repo: CameraRepository
 ) {
     val gridState = rememberLazyGridState()
+    val sections = remember(groups, mode) { gallerySections(groups, byMonth = mode == GroupMode.MONTH) }
     // Page size only ever grows: the catalog is published progressively (newest first, older items
     // appended at the end), so items already on screen keep their place and the loaded pages are
     // not reset by each incoming update.
@@ -635,6 +673,21 @@ private fun GroupGrid(
         if (nearEnd) visibleCount = minOf(shown + LIB_PAGE_SIZE, latestGroups.size)
     }
 
+    // rows = date headings interleaved with the first [shown] shots (paging still counts shots)
+    val rows = remember(sections, shown) {
+        val out = ArrayList<GridRow>()
+        var taken = 0
+        for (sec in sections) {
+            if (taken >= shown) break
+            val part = sec.groups.take(shown - taken)
+            if (part.isEmpty()) continue
+            out.add(GridRow.Header(sec.title, sec.groups.size))
+            part.forEach { out.add(GridRow.Shot(it)) }
+            taken += part.size
+        }
+        out
+    }
+
     LazyVerticalGrid(
         state = gridState,
         columns = GridCells.Fixed(3),
@@ -644,17 +697,31 @@ private fun GroupGrid(
             .clip(RoundedCornerShape(22.dp)),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
-        contentPadding = PaddingValues(top = 6.dp, bottom = 104.dp)
+        contentPadding = PaddingValues(top = 2.dp, bottom = 104.dp)
     ) {
-        items(groups.take(shown), key = { it.key }) { g ->
-            GroupCell(
-                group = g,
-                selected = g.key in selectedKeys,
-                hiEnabled = hiEnabled,
-                onClick = { onOpen(g) },
-                onToggle = { onToggle(g.key) },
-                repo = repo
-            )
+        items(
+            items = rows,
+            key = { r ->
+                when (r) {
+                    is GridRow.Header -> "h:" + r.title
+                    is GridRow.Shot -> r.group.key
+                }
+            },
+            span = { r ->
+                if (r is GridRow.Header) GridItemSpan(maxLineSpan) else GridItemSpan(1)
+            }
+        ) { r ->
+            when (r) {
+                is GridRow.Header -> DateHeader(r.title, r.count)
+                is GridRow.Shot -> GroupCell(
+                    group = r.group,
+                    selected = r.group.key in selectedKeys,
+                    hiEnabled = hiEnabled,
+                    onClick = { onOpen(r.group) },
+                    onToggle = { onToggle(r.group.key) },
+                    repo = repo
+                )
+            }
         }
         if (shown < groups.size) {
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -671,6 +738,56 @@ private fun GroupGrid(
                     )
                 }
             }
+        }
+    }
+}
+
+private sealed interface GridRow {
+    data class Header(val title: String, val count: Int) : GridRow
+    data class Shot(val group: ShotGroup) : GridRow
+}
+
+@Composable
+private fun DateHeader(title: String, count: Int) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 6.dp, end = 6.dp, top = 14.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            color = Ink,
+            letterSpacing = (-0.3).sp
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(text = "$count 项", fontSize = 12.sp, color = Sub)
+    }
+}
+
+@Composable
+private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val bg by animateColorAsState(
+        targetValue = if (selected) Ink else Color.Transparent,
+        animationSpec = tween(200),
+        label = "modeBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) Color.White else Sub,
+        animationSpec = tween(200),
+        label = "modeFg"
+    )
+    Pressable(scaleDown = 0.92f, onClick = onClick) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(bg, RoundedCornerShape(50))
+                .then(if (selected) Modifier else Modifier.border(1.dp, Hair, RoundedCornerShape(50)))
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg)
         }
     }
 }
