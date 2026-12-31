@@ -1,5 +1,10 @@
 package com.tether.d7100.ui
 
+import android.widget.Toast
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -130,6 +135,10 @@ fun LibraryScreen(
     var filter by rememberSaveable { mutableStateOf(LibFilter.ALL) }
     var groupMode by rememberSaveable { mutableStateOf(GroupMode.DAY) }
     var selectedKeys by remember { mutableStateOf(setOf<String>()) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var confirmDelete by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
 
     // quiet incremental catalog check while the library is visible: only GetObjectHandles is
     // sent every few seconds; metadata is fetched solely for files that are actually new.
@@ -332,11 +341,61 @@ fun LibraryScreen(
             visible = selectedGroups.isNotEmpty(),
             groups = selectedGroups,
             onClick = { onRequestSave(selectedGroups) },
+            onDelete = { confirmDelete = true },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(start = 18.dp, end = 18.dp, bottom = 92.dp)
                 .widthIn(max = ContentMaxWidth)
+        )
+    }
+
+    // delete confirmation: removes the selected shot groups (JPG + RAW) from the card for good
+    if (confirmDelete && selectedGroups.isNotEmpty()) {
+        val groupsToDelete = selectedGroups
+        val fileCount = groupsToDelete.sumOf { it.files.size }
+        AlertDialog(
+            onDismissRequest = { if (!deleting) confirmDelete = false },
+            containerColor = Card,
+            title = {
+                Text("从存储卡删除？", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+            },
+            text = {
+                Text(
+                    "将删除选中的 ${groupsToDelete.size} 项，共 $fileCount 个文件（每项的 JPG 与 RAW 会一起删除），删除后无法恢复。",
+                    fontSize = 14.sp,
+                    color = Sub,
+                    lineHeight = 20.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = {
+                        deleting = true
+                        scope.launch {
+                            val handles = groupsToDelete.flatMap { g -> g.files.map { it.handle } }
+                            val res = repo.deleteObjects(handles)
+                            deleting = false
+                            confirmDelete = false
+                            res.onSuccess { n ->
+                                selectedKeys = emptySet()
+                                val msg = if (n < handles.size) "已删除 $n 个文件，其余删除失败" else "已从存储卡删除 $n 个文件"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }.onFailure { e ->
+                                Toast.makeText(context, "删除失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (deleting) "删除中…" else "删除", color = Red, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !deleting, onClick = { confirmDelete = false }) {
+                    Text("取消", color = Sub)
+                }
+            }
         )
     }
 }
@@ -485,6 +544,7 @@ private fun SelectionSaveBar(
     visible: Boolean,
     groups: List<ShotGroup>,
     onClick: () -> Unit,
+    onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -533,6 +593,31 @@ private fun SelectionSaveBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                // delete from card: every file of the selected groups (JPG + RAW) goes together
+                Pressable(onClick = onDelete, scaleDown = 0.86f) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "删除",
+                            tint = Color(0xFFFF6B60),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "删除",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFFF6B60)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
                 Icon(
                     imageVector = Icons.Rounded.ArrowForward,
                     contentDescription = null,

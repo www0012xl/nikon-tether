@@ -1443,6 +1443,59 @@ class CameraRepository(context: Context) {
         }
     }
 
+    /**
+     * Deletes objects straight from the camera card (PTP DeleteObject 0x100B). Callers pass every
+     * handle of a shot group so JPG + RAW are always removed together. Waits for transfers /
+     * capture / live view to finish first (they own the PTP session), drops local caches and
+     * refreshes the catalog afterwards. Returns how many files were actually deleted.
+     */
+    suspend fun deleteObjects(handles: List<Int>): Result<Int> = withContext(Dispatchers.IO) {
+        if (handles.isEmpty()) return@withContext Result.success(0)
+        log("删除请求：${handles.size} 个文件 #${handles.joinToString(",")}")
+        if (demoMode) {
+            _objects.value = _objects.value.filter { it.handle !in handles }
+            _catalog.value = CatalogState.Loaded(_objects.value.size)
+            log("演示：已从存储卡删除 ${handles.size} 个文件")
+            return@withContext Result.success(handles.size)
+        }
+        val s = session
+        if (s == null || _connection.value !is ConnectionState.Connected) {
+            log("删除失败：相机未连接")
+            return@withContext Result.failure(Exception("相机未连接"))
+        }
+        var deleted = 0
+        var lastError: String? = null
+        for (h in handles) {
+            var waited = 0
+            while ((heavyIo || captureBusy || liveViewActive) && waited < 150) {
+                delay(100)
+                waited++
+            }
+            val r = runCatching { s.deleteObject(h) }
+            if (r.isSuccess) {
+                deleted++
+                thumbMemory.remove(h)
+                quickMemory.remove(h)
+                fullMemory.remove(h)
+                thumbFailed.remove(h)
+                runCatching { File(thumbDir, "$h.jpg").delete() }
+            } else {
+                val msg = r.exceptionOrNull()?.message ?: "删除失败"
+                lastError = msg
+                log("删除 #$h 失败：$msg")
+            }
+        }
+        if (deleted > 0) {
+            _objects.value = _objects.value.filter { it.handle !in handles }
+            log("已从存储卡删除 $deleted 个文件")
+            appScope.launch {
+                delay(500)
+                requestCatalogRefresh(quiet = true)
+            }
+        }
+        if (deleted == 0 && lastError != null) Result.failure(Exception(lastError)) else Result.success(deleted)
+    }
+
     fun cancelTransfer(handle: Int) {
         val cur = _transfers.value.firstOrNull { it.handle == handle } ?: return
         when (cur.state) {

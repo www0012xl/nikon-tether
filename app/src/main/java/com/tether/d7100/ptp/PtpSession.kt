@@ -427,6 +427,17 @@ class PtpSession(private val transport: PtpUsbTransport) {
         return PtpPropDesc(propCode, dataType, getSet, value, formFlag, enums, minV, maxV, stepV)
     }
 
+    /**
+     * PTP DeleteObject (0x100B): removes one object from the card (there is no recycle bin, so
+     * the caller must have confirmed). A non-OK response throws with a readable message.
+     */
+    fun deleteObject(handle: Int) {
+        val r = command(Ptp.OP_DELETE_OBJECT, intArrayOf(handle), timeout = 8000)
+        if (r.code != Ptp.RC_OK) {
+            throw PtpException("删除失败：${Ptp.responseName(r.code)}", r.code)
+        }
+    }
+
     fun getDevicePropValue(code: Int, dataType: Int): Any? {
         val r = command(Ptp.OP_GET_DEVICE_PROP_VALUE, intArrayOf(code))
         if (r.code != Ptp.RC_OK || r.payload == null) return null

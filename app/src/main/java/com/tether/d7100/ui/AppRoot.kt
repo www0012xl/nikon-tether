@@ -141,13 +141,9 @@ fun AppRoot(repo: CameraRepository) {
                     AnimatedContent(
                         targetState = tab,
                         transitionSpec = {
-                            // the 3D view is a TextureView now, so it follows this slide transform
-                            // together with the rest of the page (no residue, no flash)
-                            val dir = if (targetState > initialState) 1 else -1
-                            (slideInHorizontally(
-                                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-                            ) { it * dir / 5 } + fadeIn(tween(240))) togetherWith
-                                (slideOutHorizontally(animationSpec = tween(200)) { -it * dir / 6 } + fadeOut(tween(160)))
+                            // cross-fade between tabs (the 3D view is a TextureView now, so it fades
+                            // together with the rest of the page instead of flashing)
+                            fadeIn(tween(180)) togetherWith fadeOut(tween(140))
                         },
                         label = "tabs"
                     ) { t ->
