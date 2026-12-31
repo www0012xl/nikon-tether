@@ -39,6 +39,7 @@ import com.tether.d7100.util.ExifLite
 import com.tether.d7100.util.FilterSpec
 import com.tether.d7100.util.Fmt
 import com.tether.d7100.util.GlDiag
+import com.tether.d7100.util.PhotoDates
 import com.tether.d7100.util.LiveViewFrames
 import com.tether.d7100.util.PhotoFilters
 import com.tether.d7100.util.RawPreview
@@ -855,6 +856,10 @@ class CameraRepository(context: Context) {
     @Volatile
     private var catalogRerun = false
 
+    /** Whether the queued rerun should run quietly (only a manual refresh forces the UI state). */
+    @Volatile
+    private var catalogRerunQuiet = true
+
     @Volatile
     private var lastAutoCatalogAt = 0L
 
@@ -864,8 +869,9 @@ class CameraRepository(context: Context) {
         requestCatalogRefresh(quiet = false)
     }
 
-    /** Manual pull-to-refresh: handle-diff only, new files' metadata is read one by one. */
+    /** Manual pull-to-refresh (or the refresh button): handle-diff only, new files' metadata is read one by one. */
     fun refreshCatalog() {
+        log("手动刷新图库")
         requestCatalogRefresh(quiet = false)
     }
 
@@ -901,16 +907,30 @@ class CameraRepository(context: Context) {
             return
         }
         if (catalogJob?.isActive == true) {
+            // a pass is already running: queue another one; a manual refresh must NOT be
+            // downgraded to a quiet pass, otherwise the UI never enters Loading and the
+            // pull-to-refresh spinner would spin forever
+            if (!quiet) catalogRerunQuiet = false
             catalogRerun = true
             return
         }
         catalogJob = appScope.launch {
+            var runQuiet = quiet
             do {
                 catalogRerun = false
-                runCatalogPass(quiet)
+                runCatalogPass(runQuiet)
+                runQuiet = catalogRerunQuiet
+                catalogRerunQuiet = true
             } while (catalogRerun && _connection.value is ConnectionState.Connected)
         }
     }
+
+    /** Newest first by parsed capture date (any PTP layout), handle as tie-breaker/fallback. */
+    private fun sortedByNewest(list: List<CameraObject>): List<CameraObject> =
+        list.sortedWith(
+            compareByDescending<CameraObject> { PhotoDates.epoch(it.dateRaw) ?: Long.MIN_VALUE }
+                .thenByDescending { it.handle }
+        )
 
     private suspend fun runCatalogPass(quiet: Boolean) {
         val s = session ?: return
@@ -946,10 +966,18 @@ class CameraRepository(context: Context) {
                         _catalog.value = CatalogState.Loading(done, ordered.size)
                     }
                 }
-                out.sortByDescending { it.handle }
+                val newest = sortedByNewest(out)
+                out.clear()
+                out.addAll(newest)
                 _objects.value = out
                 _catalog.value = CatalogState.Loaded(out.size)
                 log("目录读取完成，共 ${out.size} 个文件")
+                out.firstOrNull()?.let { o ->
+                    log(
+                        "目录首项（最新）：${o.filename} 拍摄日期=「${o.captureDate}」" +
+                            "修改日期=「${o.modDate}」解析=${PhotoDates.day(o.dateRaw) ?: "失败"} ${o.width}×${o.height}"
+                    )
+                }
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
             } else {
                 // incremental: the handle list is the only card access; metadata is fetched only
@@ -971,7 +999,7 @@ class CameraRepository(context: Context) {
                     }
                 }
                 if (addedObjects > 0 || removed.isNotEmpty()) {
-                    fresh = fresh.sortedByDescending { it.handle }
+                    fresh = sortedByNewest(fresh)
                     _objects.value = fresh
                     log("增量刷新：新增 $addedObjects，移除 ${removed.size}，当前 ${fresh.size} 个文件")
                     runCatching { _storage.value = s.getStorageInfo(storageId) }
@@ -2049,14 +2077,23 @@ class CameraRepository(context: Context) {
             var notLiveCount = 0
             var ioFailures = 0
             var lastSettingPollAt = 0L
+            // frame-rate diagnosis: time spent waiting for a frame, decoding it and polling the
+            // body settings, logged once per ~4 s so a low fps can be attributed to the camera,
+            // the decoder or our own polling (state snapshot also carries fps in live=...)
+            var perfStart = SystemClock.elapsedRealtime()
+            var perfFrames = 0
+            var perfWaitMs = 0L
+            var perfDecodeMs = 0L
+            var perfPollMs = 0L
             while (liveViewActive && _connection.value is ConnectionState.Connected) {
                 if (!isActive) break
                 // the home poll is paused while live view owns the PTP session, but the user may
                 // turn the physical dials on the body: re-read the settings about once a second
                 // so the parameter boxes follow the camera (7 quick GetDevicePropValue calls)
                 val pollNow = SystemClock.elapsedRealtime()
-                if (pollNow - lastSettingPollAt >= 1200L) {
+                if (pollNow - lastSettingPollAt >= 3000L) {
                     lastSettingPollAt = pollNow
+                    val pollT0 = SystemClock.elapsedRealtime()
                     val polled = HashMap<Int, Any>()
                     for (def in SETTING_DEFS) {
                         val type = propTypes[def.code] ?: continue
@@ -2075,7 +2112,9 @@ class CameraRepository(context: Context) {
                         val onMovieDial = (recCond and (1L shl 13)) == 0L
                         if (_cameraVideoMode.value != onMovieDial) _cameraVideoMode.value = onMovieDial
                     }
+                    perfPollMs += SystemClock.elapsedRealtime() - pollT0
                 }
+                val frameT0 = SystemClock.elapsedRealtime()
                 val pkt: PtpPacket = try {
                     s.tryOperation(Ptp.OP_NIKON_GET_LIVE_VIEW_IMG, IntArray(0), 2500)
                 } catch (e: Exception) {
@@ -2088,6 +2127,7 @@ class CameraRepository(context: Context) {
                     delay(140)
                     continue
                 }
+                perfWaitMs += SystemClock.elapsedRealtime() - frameT0
                 when (pkt.code) {
                     Ptp.RC_OK -> {
                         ioFailures = 0
@@ -2107,10 +2147,13 @@ class CameraRepository(context: Context) {
                             // alternate between two buffers so the UI never draws the one being written
                             frameSlot = 1 - frameSlot
                             val reuse = frameBufs[frameSlot]
+                            val decT0 = SystemClock.elapsedRealtime()
                             val bmp = decodeLiveFrame(jpeg, reuse)
+                            perfDecodeMs += SystemClock.elapsedRealtime() - decT0
                             if (bmp != null) {
                                 frameBufs[frameSlot] = bmp
                                 count++
+                                perfFrames++
                                 // record the body's live-view JPEG size once (the frame size is
                                 // fixed by the camera firmware, 0x9203 takes no parameter)
                                 if (count == 1) log("实时取景首帧：${bmp.width}×${bmp.height} JPEG ${jpeg.size} 字节")
@@ -2129,6 +2172,29 @@ class CameraRepository(context: Context) {
                                 )
                             }
                         }
+                        val perfNow = SystemClock.elapsedRealtime()
+                        val perfElapsed = perfNow - perfStart
+                        if (perfElapsed >= 4000L && perfFrames > 0) {
+                            val secs = perfElapsed / 1000.0
+                            log(
+                                "实时取景性能：%.1f fps（%d 帧/%d ms）读帧均 %.0f ms 解码均 %.0f ms 轮询 %d ms（%d 帧）"
+                                    .format(
+                                        java.util.Locale.US,
+                                        perfFrames / secs,
+                                        perfFrames,
+                                        perfElapsed,
+                                        perfWaitMs.toDouble() / perfFrames,
+                                        perfDecodeMs.toDouble() / perfFrames,
+                                        perfPollMs,
+                                        perfFrames
+                                    )
+                            )
+                            perfStart = perfNow
+                            perfFrames = 0
+                            perfWaitMs = 0L
+                            perfDecodeMs = 0L
+                            perfPollMs = 0L
+                        }
                     }
                     Ptp.RC_DEVICE_BUSY, Ptp.RC_NIKON_NOT_LIVE_VIEW -> {
                         notLiveCount++
@@ -2137,7 +2203,7 @@ class CameraRepository(context: Context) {
                                 "机身接受了启动命令但未返回画面（可能仍在回放/菜单界面，或当前模式不支持）"
                             break
                         }
-                        delay(60)
+                        delay(15)
                     }
                     else -> {
                         exitError = liveViewStartFailure(pkt.code)
@@ -2944,6 +3010,7 @@ class CameraRepository(context: Context) {
                 .append(l.battery?.let { "$it%" } ?: "-").append("/")
                 .append(l.flashModeText ?: "-")
             append(" live=").append(live.phase).append(if (liveViewActive) "(on)" else "")
+            if (liveViewActive) append(" fps=").append(String.format(java.util.Locale.US, "%.0f", live.fps))
             append(" rec=").append(if (rec.active) "1" else "0")
             append(" cap=").append(cap)
             append(" xfer=q").append(x.count { it.state == TransferState.QUEUED })

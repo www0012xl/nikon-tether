@@ -19,20 +19,7 @@ object Fmt {
     }
 
     /** Converts PTP date "YYYYMMDDThhmmss" (optionally with .s fraction / timezone) to a friendly string. */
-    fun ptpDate(raw: String): String {
-        if (raw.length < 15) return raw
-        return try {
-            val y = raw.substring(0, 4)
-            val mo = raw.substring(4, 6)
-            val d = raw.substring(6, 8)
-            val h = raw.substring(9, 11)
-            val mi = raw.substring(11, 13)
-            val s = raw.substring(13, 15)
-            "$y-$mo-$d $h:$mi:$s"
-        } catch (_: Exception) {
-            raw
-        }
-    }
+    fun ptpDate(raw: String): String = PhotoDates.pretty(raw)
 
     fun trimNumber(v: Double, decimals: Int = 1): String {
         return if (Math.abs(v - Math.round(v)) < 0.0001) Math.round(v).toString()

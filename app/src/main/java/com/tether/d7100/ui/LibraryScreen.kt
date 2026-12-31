@@ -12,6 +12,10 @@ import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -56,6 +60,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -222,7 +227,39 @@ fun LibraryScreen(
                         }
                     }
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(8.dp))
+                // manual refresh: one tap re-reads the card's handle list and pulls metadata
+                // for anything new (the grid pull-to-refresh does the same thing)
+                val busyNow = catalog is CatalogState.Loading
+                val spin = rememberInfiniteTransition(label = "refreshSpin")
+                val angle by spin.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(tween(900), RepeatMode.Restart),
+                    label = "refreshAngle"
+                )
+                Pressable(
+                    onClick = { if (!busyNow) onRefresh() },
+                    scaleDown = 0.88f
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Field),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新图库",
+                            tint = if (busyNow) Sub else Ink,
+                            modifier = Modifier
+                                .size(19.dp)
+                                .graphicsLayer { rotationZ = if (busyNow) angle else 0f }
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
                 GroupModeSegmented(
                     mode = groupMode,
                     onChange = {

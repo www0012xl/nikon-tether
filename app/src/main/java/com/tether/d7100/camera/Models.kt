@@ -3,6 +3,7 @@ package com.tether.d7100.camera
 import com.tether.d7100.ptp.Ptp
 import com.tether.d7100.ptp.PtpObjectInfo
 import com.tether.d7100.util.Fmt
+import com.tether.d7100.util.PhotoDates
 
 /** One "shot": a JPEG and/or RAW pair with the same base name, plus optional video. */
 data class ShotGroup(
@@ -54,10 +55,10 @@ fun groupObjects(objects: List<CameraObject>): List<ShotGroup> {
             ObjectKind.OTHER -> if (h.other == null) h.other = obj
         }
     }
-    // newest shot first: sort by capture time (PTP "YYYYMMDDThhmmss"), then by object handle
+    // newest shot first: sort by the parsed capture time (any PTP date layout, with the
+    // modification date as fallback), then by object handle for shots without a usable date
     fun timeKey(g: ShotGroup): Long =
-        g.files.mapNotNull { it.captureDate.filter(Char::isDigit).take(17).toLongOrNull() }
-            .maxOrNull() ?: Long.MIN_VALUE
+        g.files.mapNotNull { PhotoDates.epoch(it.dateRaw) }.maxOrNull() ?: Long.MIN_VALUE
 
     return map.map { (key, h) -> ShotGroup(key, h.base, h.jpg, h.raw, h.video, h.other) }
         .sortedWith(
@@ -120,8 +121,13 @@ data class CameraObject(
     val width: Int,
     val height: Int,
     val captureDate: String,
-    val kind: ObjectKind
-)
+    val kind: ObjectKind,
+    /** PTP modification date (fallback when the body leaves the capture date blank). */
+    val modDate: String = ""
+) {
+    /** Best usable date string for this object: capture date, else modification date. */
+    val dateRaw: String get() = captureDate.takeIf { PhotoDates.day(it) != null } ?: modDate
+}
 
 fun PtpObjectInfo.toCameraObject(): CameraObject? {
     // Skip associations / folders
@@ -135,7 +141,8 @@ fun PtpObjectInfo.toCameraObject(): CameraObject? {
         width = imageWidth,
         height = imageHeight,
         captureDate = captureDate,
-        kind = kindFromFilename(name)
+        kind = kindFromFilename(name),
+        modDate = modificationDate
     )
 }
 
@@ -267,6 +274,4 @@ data class SettingOption(val value: Any?, val label: String, val selected: Boole
 
 /** yyyyMMdd of the newest file in the shot, or null when the camera gave no usable date. */
 val ShotGroup.captureDay: String?
-    get() = files.mapNotNull { f ->
-        f.captureDate.filter(Char::isDigit).take(8).takeIf { it.length == 8 }
-    }.maxOrNull()
+    get() = files.mapNotNull { f -> PhotoDates.day(f.dateRaw) }.maxOrNull()
