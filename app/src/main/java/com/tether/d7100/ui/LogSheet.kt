@@ -1,5 +1,7 @@
 package com.tether.d7100.ui
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -61,11 +63,21 @@ fun LogSheet(
     onClose: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     var copied by remember { mutableStateOf(false) }
+    var savedMsg by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     LaunchedEffect(copied) {
         if (copied) {
             kotlinx.coroutines.delay(1600)
             copied = false
+        }
+    }
+    LaunchedEffect(savedMsg) {
+        if (savedMsg != null) {
+            kotlinx.coroutines.delay(4000)
+            savedMsg = null
         }
     }
 
@@ -132,11 +144,38 @@ fun LogSheet(
                     )
                     Spacer(Modifier.height(1.dp))
                     Text(
-                        text = "${logs.size} 条 · 最新的在最下面",
+                        text = savedMsg ?: "${logs.size} 条 · 最新的在最下面",
                         fontSize = 11.5.sp,
-                        color = Sub
+                        color = if (savedMsg != null) Green else Sub
                     )
                 }
+                // save as a .txt file (Downloads/Tether): easy to send to a PC as a file even when
+                // the log is too long for a chat message
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Field)
+                        .clickable(enabled = logs.isNotEmpty() && !saving) {
+                            saving = true
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val path = saveLogFile(ctx, logs)
+                                withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    saving = false
+                                    savedMsg = if (path != null) "已保存：$path" else "保存失败，请用复制"
+                                }
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (saving) "保存中…" else "存文件",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Ink
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
                 // copy all
                 Row(
                     modifier = Modifier
@@ -240,3 +279,39 @@ fun LogSheet(
 }
 
 private val Color_Scrim = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.42f)
+
+/**
+ * Writes the whole operation log to a plain-text file the user can attach in WeChat / copy via
+ * USB: MediaStore Downloads/Tether/tether-log-*.txt on Android 10+, else the app's external
+ * files dir. Returns a short location label for the sheet header.
+ */
+private fun saveLogFile(ctx: android.content.Context, logs: List<String>): String? {
+    val name = "tether-log-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+        .format(java.util.Date()) + ".txt"
+    val content = logs.joinToString("\n")
+    try {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/Tether")
+            }
+            val uri = ctx.contentResolver.insert(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+            )
+            if (uri != null) {
+                ctx.contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                return "下载/Tether/$name"
+            }
+        }
+    } catch (_: Throwable) {
+    }
+    return try {
+        val dir = java.io.File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "logs").apply { mkdirs() }
+        val f = java.io.File(dir, name)
+        f.writeText(content, Charsets.UTF_8)
+        f.absolutePath
+    } catch (_: Throwable) {
+        null
+    }
+}
