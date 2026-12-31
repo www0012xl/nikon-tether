@@ -621,8 +621,8 @@ fun LiveViewScreen(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
-                // ---- top bar: title block on the left (no exit button here), fullscreen and
-                // exit on the right; fixed height with badges keeping constant width
+                // ---- top bar: title block on the left, exit button on the right; fixed height
+                // with badges keeping constant width
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -652,20 +652,12 @@ fun LiveViewScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    // exit live view: top-right corner (moved up from the bottom bar)
                     LiveIconButton(
-                        icon = Icons.Rounded.Fullscreen,
-                        description = "全屏横屏",
-                        size = 36.dp,
-                        iconSize = 19.dp,
-                        onClick = { toggleFullscreen() }
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    // exit live view: top-right corner
-                    LiveIconButton(
-                        icon = Icons.Rounded.KeyboardArrowDown,
-                        description = "收起实时取景",
-                        size = 36.dp,
-                        iconSize = 20.dp,
+                        icon = Icons.Rounded.Close,
+                        description = "退出实时取景",
+                        size = 38.dp,
+                        iconSize = 21.dp,
                         onClick = onClose
                     )
                 }
@@ -863,15 +855,15 @@ fun LiveViewScreen(
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         LiveIconButton(
-                            icon = Icons.Rounded.Close,
-                            description = "退出实时取景",
+                            icon = Icons.Rounded.Fullscreen,
+                            description = "全屏横屏",
                             size = 58.dp,
                             iconSize = 24.dp,
-                            onClick = onClose
+                            onClick = { toggleFullscreen() }
                         )
                         Spacer(Modifier.height(7.dp))
                         Text(
-                            text = "退出",
+                            text = "全屏",
                             color = Color.White.copy(alpha = 0.72f),
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium

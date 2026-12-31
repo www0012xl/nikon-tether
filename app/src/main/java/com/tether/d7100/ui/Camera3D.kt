@@ -305,77 +305,89 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
 
     var renderer: GLSurfaceView.Renderer? = null
 
-    private var thread: HandlerThread? = null
-    private var handler: Handler? = null
+    /**
+     * One GL session per SurfaceTexture: its EGL objects live only on its own render thread.
+     * Keeping them inside the session (instead of in fields on the view) is what makes a fast
+     * destroy -> available cycle safe: the teardown of the old session can never reach the EGL
+     * context of a freshly started one (this used to blank the 3D model after leaving live view
+     * in landscape, when the surface was recreated during the orientation change).
+     */
+    private class GlSession {
+        var thread: HandlerThread? = null
+        var handler: Handler? = null
+        var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        var context: EGLContext = EGL14.EGL_NO_CONTEXT
+        var surface: EGLSurface = EGL14.EGL_NO_SURFACE
+        @Volatile var alive = true
+        @Volatile var dirty = true
+    }
 
-    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var eglConfig: android.opengl.EGLConfig? = null
-
-    @Volatile private var dirty = true
+    @Volatile private var session: GlSession? = null
 
     init {
         isOpaque = true
         surfaceTextureListener = this
     }
 
-    /** Safe from any thread; renders one frame on the GL thread. */
+    /** Safe from any thread; renders one frame on the current GL thread. */
     fun requestRender() {
-        dirty = true
-        handler?.post { renderFrame() }
+        val s = session ?: return
+        val h = s.handler ?: return
+        if (!s.alive) return
+        s.dirty = true
+        h.post { if (s.alive) render(s) }
     }
 
     fun onResume() {}
 
     fun onPause() {
-        stopRenderThread()
+        stopSession()
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-        startRenderThread(surface, width, height)
+        stopSession()
+        val s = GlSession()
+        val t = HandlerThread("TetherGL")
+        t.start()
+        val h = Handler(t.looper)
+        s.thread = t
+        s.handler = h
+        session = s
+        h.post {
+            if (!s.alive || session !== s) return@post
+            initEgl(s, surface, width, height)
+        }
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-        val h = handler ?: return
+        val s = session ?: return
+        val h = s.handler ?: return
+        if (!s.alive) return
         h.post {
-            if (eglSurface === EGL14.EGL_NO_SURFACE) return@post
+            if (!s.alive || session !== s || s.surface === EGL14.EGL_NO_SURFACE) return@post
             try {
                 surface.setDefaultBufferSize(width, height)
-                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                EGL14.eglMakeCurrent(s.display, s.surface, s.surface, s.context)
                 renderer?.onSurfaceChanged(null, width, height)
-                dirty = true
-                renderFrame()
+                s.dirty = true
+                render(s)
             } catch (_: Throwable) {
             }
         }
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-        stopRenderThread()
+        stopSession()
         return true
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
 
-    private fun startRenderThread(surface: SurfaceTexture, width: Int, height: Int) {
-        stopRenderThread()
-        val t = HandlerThread("TetherGL")
-        t.start()
-        thread = t
-        val h = Handler(t.looper)
-        handler = h
-        h.post {
-            if (handler !== h) return@post
-            initEgl(surface, width, height)
-        }
-    }
-
-    private fun initEgl(surface: SurfaceTexture, width: Int, height: Int) {
+    private fun initEgl(s: GlSession, surface: SurfaceTexture, width: Int, height: Int) {
         try {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             val version = IntArray(2)
-            EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+            EGL14.eglInitialize(display, version, 0, version, 1)
             val configAttrs = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
@@ -387,59 +399,69 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
             )
             val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
             val count = IntArray(1)
-            EGL14.eglChooseConfig(eglDisplay, configAttrs, 0, configs, 0, 1, count, 0)
-            eglConfig = configs[0]
-            eglContext = EGL14.eglCreateContext(
-                eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT,
+            EGL14.eglChooseConfig(display, configAttrs, 0, configs, 0, 1, count, 0)
+            val config = configs[0] ?: return
+            val context = EGL14.eglCreateContext(
+                display, config, EGL14.EGL_NO_CONTEXT,
                 intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
             )
             surface.setDefaultBufferSize(width, height)
-            eglSurface = EGL14.eglCreateWindowSurface(
-                eglDisplay, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0
+            val eglSurface = EGL14.eglCreateWindowSurface(
+                display, config, surface, intArrayOf(EGL14.EGL_NONE), 0
             )
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            s.display = display
+            s.context = context
+            s.surface = eglSurface
+            EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)
+            if (!s.alive || session !== s) {
+                destroyEgl(s)
+                return
+            }
             renderer?.onSurfaceCreated(null, null)
             renderer?.onSurfaceChanged(null, width, height)
-            dirty = true
-            renderFrame()
+            s.dirty = true
+            render(s)
         } catch (t: Throwable) {
             android.util.Log.w("Tether", "GL init failed: ${t.message}")
         }
     }
 
-    private fun renderFrame() {
-        if (eglSurface === EGL14.EGL_NO_SURFACE || !dirty) return
-        dirty = false
+    private fun render(s: GlSession) {
+        if (!s.alive || session !== s || s.surface === EGL14.EGL_NO_SURFACE || !s.dirty) return
+        s.dirty = false
         try {
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            EGL14.eglMakeCurrent(s.display, s.surface, s.surface, s.context)
             renderer?.onDrawFrame(null)
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            EGL14.eglSwapBuffers(s.display, s.surface)
         } catch (t: Throwable) {
             android.util.Log.w("Tether", "GL frame failed: ${t.message}")
         }
     }
 
-    private fun stopRenderThread() {
-        val h = handler ?: return
-        handler = null
-        val t = thread
-        thread = null
-        h.post {
-            try {
-                if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
-                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                    if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
-                    if (eglContext !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                    EGL14.eglReleaseThread()
-                    EGL14.eglTerminate(eglDisplay)
-                }
-            } catch (_: Throwable) {
+    private fun stopSession() {
+        val s = session ?: return
+        session = null
+        s.alive = false
+        val h = s.handler
+        h?.post { destroyEgl(s) }
+        s.thread?.quitSafely()
+    }
+
+    /** Runs on the session's own render thread and only touches that session's EGL objects. */
+    private fun destroyEgl(s: GlSession) {
+        try {
+            if (s.display !== EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(s.display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (s.surface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(s.display, s.surface)
+                if (s.context !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(s.display, s.context)
+                EGL14.eglReleaseThread()
+                EGL14.eglTerminate(s.display)
             }
-            eglDisplay = EGL14.EGL_NO_DISPLAY
-            eglSurface = EGL14.EGL_NO_SURFACE
-            eglContext = EGL14.EGL_NO_CONTEXT
+        } catch (_: Throwable) {
         }
-        t?.quitSafely()
+        s.display = EGL14.EGL_NO_DISPLAY
+        s.surface = EGL14.EGL_NO_SURFACE
+        s.context = EGL14.EGL_NO_CONTEXT
     }
 }
 
