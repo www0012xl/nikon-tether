@@ -1771,6 +1771,15 @@ class CameraRepository(context: Context) {
 
     // ------------------------------------------------------------------ live view (Nikon 0x9201 / 0x9203)
 
+    private val _cameraVideoMode = MutableStateFlow<Boolean?>(null)
+
+    /**
+     * Body photo/movie dial as reported by the camera while live view runs: true = movie dial,
+     * false = photo dial, null = unknown (not probed / live view closed). Derived from bit 13 of
+     * MovieRecProhibitCondition (0xD0A4), which the body sets while it is on the photo dial.
+     */
+    val cameraVideoMode: StateFlow<Boolean?> = _cameraVideoMode
+
     private val _liveView = MutableStateFlow(LiveViewState())
     val liveView: StateFlow<LiveViewState> = _liveView
 
@@ -2038,8 +2047,34 @@ class CameraRepository(context: Context) {
             var count = 0
             var notLiveCount = 0
             var ioFailures = 0
+            var lastSettingPollAt = 0L
             while (liveViewActive && _connection.value is ConnectionState.Connected) {
                 if (!isActive) break
+                // the home poll is paused while live view owns the PTP session, but the user may
+                // turn the physical dials on the body: re-read the settings about once a second
+                // so the parameter boxes follow the camera (7 quick GetDevicePropValue calls)
+                val pollNow = SystemClock.elapsedRealtime()
+                if (pollNow - lastSettingPollAt >= 1200L) {
+                    lastSettingPollAt = pollNow
+                    val polled = HashMap<Int, Any>()
+                    for (def in SETTING_DEFS) {
+                        val type = propTypes[def.code] ?: continue
+                        val v = runCatching { s.getDevicePropValue(def.code, type) }.getOrNull() as? Number
+                            ?: continue
+                        polled[def.code] = v
+                    }
+                    if (polled.isNotEmpty()) {
+                        syncSettingValues(polled)
+                        for ((code, v) in polled) applySettingToLens(code, v)
+                    }
+                    // body photo/movie dial: bit 13 of MovieRecProhibitCondition is set on the
+                    // photo dial, so the UI can follow the physical dial automatically
+                    val recCond = readPropNumber(s, Ptp.PROP_NIKON_MOVIE_PROHIBIT)
+                    if (recCond != null) {
+                        val onMovieDial = (recCond and (1L shl 13)) == 0L
+                        if (_cameraVideoMode.value != onMovieDial) _cameraVideoMode.value = onMovieDial
+                    }
+                }
                 val pkt: PtpPacket = try {
                     s.tryOperation(Ptp.OP_NIKON_GET_LIVE_VIEW_IMG, IntArray(0), 2500)
                 } catch (e: Exception) {
@@ -2114,6 +2149,7 @@ class CameraRepository(context: Context) {
         } catch (e: Exception) {
             exitError = "实时取景中断" to (e.message ?: "未知错误")
         } finally {
+            _cameraVideoMode.value = null
             // leaving live view while recording: stop the clip first so the file is finalised
             if (_recording.value.active || _recording.value.busy) {
                 log("退出取景，自动停止录像…")

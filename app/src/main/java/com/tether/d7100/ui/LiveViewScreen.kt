@@ -1,5 +1,18 @@
 package com.tether.d7100.ui
 
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import kotlin.math.roundToInt
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.draw.shadow
+import androidx.compose.foundation.layout.offset
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.animateColorAsState
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -139,6 +152,7 @@ fun LiveViewScreen(
     onClose: () -> Unit
 ) {
     val live by repo.liveView.collectAsStateWithLifecycle()
+    val camVideo by repo.cameraVideoMode.collectAsStateWithLifecycle()
     val settings by repo.cameraSettings.collectAsStateWithLifecycle()
     val recording by repo.recording.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -152,6 +166,27 @@ fun LiveViewScreen(
     var shooting by remember { mutableStateOf(false) }
     // iOS-style capture mode: photo shutter or red movie record button
     var videoMode by remember { mutableStateOf(false) }
+    // follow the camera's physical photo/movie dial: whenever the body reports a change the
+    // switch mirrors it (a manual tap on the in-app switch stays until the dial moves again)
+    LaunchedEffect(camVideo) {
+        camVideo?.let { videoMode = it }
+    }
+    // landscape: the bottom parameter strip auto-hides after 3.5 s without interaction and
+    // comes back when the viewfinder is tapped
+    var paramsVisible by remember { mutableStateOf(true) }
+    var paramsTouch by remember { mutableIntStateOf(0) }
+    LaunchedEffect(paramsVisible, paramsTouch) {
+        if (paramsVisible) {
+            delay(3500)
+            paramsVisible = false
+        }
+    }
+    LaunchedEffect(landscape) {
+        if (landscape) {
+            paramsVisible = true
+            paramsTouch++
+        }
+    }
     var recElapsed by remember { mutableStateOf(0L) }
     LaunchedEffect(recording.active, recording.startedAt) {
         if (!recording.active) {
@@ -252,11 +287,24 @@ fun LiveViewScreen(
         }
     }
 
+    // every parameter box is shown; read-only properties (e.g. exposure program / metering /
+    // focus mode on most bodies) are display-only — ParamChip ignores taps / drags for them
     val numeric = remember(settings) {
         NUMERIC_PARAM_CODES.mapNotNull { code -> settings.firstOrNull { it.code == code } }
     }
     val modes = remember(settings) {
         MODE_PARAM_CODES.mapNotNull { code -> settings.firstOrNull { it.code == code } }
+    }
+    // the camera was adjusted externally (physical dial / button): the repo polls the body
+    // settings during live view, so when a setting's real value no longer matches the local
+    // override, drop the override and let the box follow the new value from the camera
+    LaunchedEffect(settings) {
+        val byCode = settings.associateBy { it.code }
+        for (code in overrides.keys.toList()) {
+            val st = byCode[code] ?: continue
+            val ov = overrides[code] ?: continue
+            if (!sameOptionValue(ov.value, st.rawValue)) overrides.remove(code)
+        }
     }
     fun labelOf(st: CameraSetting): String = overrides[st.code]?.label ?: st.valueText
     fun indexOf(st: CameraSetting): Int {
@@ -354,7 +402,14 @@ fun LiveViewScreen(
                             bitmap = shownFrame,
                             contentDescription = "实时取景画面",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(Unit) {
+                                    detectTapGestures {
+                                        paramsVisible = !paramsVisible
+                                        paramsTouch++
+                                    }
+                                }
                         )
                         FrameStatusOverlay(live, shooting)
                     }
@@ -405,14 +460,6 @@ fun LiveViewScreen(
                     .padding(start = 12.dp, end = 12.dp, top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LiveIconButton(
-                    icon = Icons.Rounded.ArrowBack,
-                    description = "收起实时取景",
-                    size = 36.dp,
-                    iconSize = 20.dp,
-                    onClick = onClose
-                )
-                Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = "实时取景",
@@ -439,14 +486,26 @@ fun LiveViewScreen(
                 }
                 LiveFpsBadge(live, streaming, shooting)
                 Spacer(Modifier.width(8.dp))
+                // exit live view: top-right corner
                 LiveIconButton(
-                    icon = Icons.Rounded.FullscreenExit,
-                    description = "退出全屏",
+                    icon = Icons.Rounded.Close,
+                    description = "退出实时取景",
                     size = 36.dp,
                     iconSize = 20.dp,
-                    onClick = { toggleFullscreen() }
+                    onClick = onClose
                 )
             }
+            // fullscreen toggle: bottom-right corner
+            LiveIconButton(
+                icon = Icons.Rounded.FullscreenExit,
+                description = "退出全屏",
+                size = 36.dp,
+                iconSize = 20.dp,
+                onClick = { toggleFullscreen() },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = 10.dp)
+            )
             // right-side AF + shutter
             Column(
                 modifier = Modifier
@@ -507,6 +566,13 @@ fun LiveViewScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 LivePillSlot(pill, pillColor, 30.dp)
+                // parameter strip: centred under the frame, auto-hides when idle, any touch on
+                // the strip restarts the countdown
+                AnimatedVisibility(
+                    visible = paramsVisible,
+                    enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 3 },
+                    exit = fadeOut(tween(200)) + slideOutVertically(tween(220)) { it / 3 }
+                ) {
                 if (live.phase != LiveViewPhase.ERROR) {
                     if (numeric.isEmpty() && modes.isEmpty()) {
                         FallbackExposureRow(lens, compact = true)
@@ -514,9 +580,18 @@ fun LiveViewScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .padding(end = 44.dp)
                                 .horizontalScroll(rememberScrollState())
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            awaitPointerEvent()
+                                            paramsTouch++
+                                        }
+                                    }
+                                }
                                 .padding(horizontal = 4.dp, vertical = 5.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
                         ) {
                             (numeric + modes).forEach { st ->
                                 ParamChip(
@@ -536,6 +611,7 @@ fun LiveViewScreen(
                         }
                     }
                 }
+                }
             }
         } else {
             // ============================================================ portrait
@@ -545,38 +621,32 @@ fun LiveViewScreen(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
-                // ---- top bar (fixed height; badge width reserved so digits never reflow)
+                // ---- top bar: title block on the left (no exit button here), fullscreen and
+                // exit on the right; fixed height with badges keeping constant width
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
-                        .padding(start = 14.dp, end = 14.dp),
+                        .height(60.dp)
+                        .padding(start = 20.dp, end = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LiveIconButton(
-                        icon = Icons.Rounded.KeyboardArrowDown,
-                        description = "收起实时取景",
-                        size = 40.dp,
-                        iconSize = 22.dp,
-                        onClick = onClose
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
                             text = "实时取景",
                             color = Color.White,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = (-0.2).sp,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.height(1.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = liveSubtitle(live, shooting),
-                            color = Color.White.copy(alpha = 0.5f),
+                            color = Color.White.copy(alpha = 0.52f),
                             fontSize = 11.5.sp,
+                            letterSpacing = 0.2.sp,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -588,6 +658,15 @@ fun LiveViewScreen(
                         size = 36.dp,
                         iconSize = 19.dp,
                         onClick = { toggleFullscreen() }
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    // exit live view: top-right corner
+                    LiveIconButton(
+                        icon = Icons.Rounded.KeyboardArrowDown,
+                        description = "收起实时取景",
+                        size = 36.dp,
+                        iconSize = 20.dp,
+                        onClick = onClose
                     )
                 }
 
@@ -838,9 +917,10 @@ private fun LiveIconButton(
     description: String,
     size: Dp,
     iconSize: Dp,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Pressable(onClick = onClick, scaleDown = 0.9f) {
+    Pressable(modifier = modifier, onClick = onClick, scaleDown = 0.9f) {
         Box(
             modifier = Modifier
                 .size(size)
@@ -976,41 +1056,96 @@ private fun RecBadge(elapsedMs: Long) {
     }
 }
 
-/** iOS-like pill switch between photo and movie modes. */
+/**
+ * iOS-style segmented switch between photo and movie modes: the white thumb slides to the
+ * selected side with a soft spring, label colours cross-fade and a short scale bounce marks the
+ * change. Used both in portrait and in the landscape side rail.
+ */
 @Composable
 private fun CaptureModeSwitch(
     videoMode: Boolean,
     enabled: Boolean,
     onChange: (Boolean) -> Unit
 ) {
-    Row(
+    val optionW = 58.dp
+    val optionH = 28.dp
+    val thumbOffset by animateDpAsState(
+        targetValue = if (videoMode) optionW else 0.dp,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = 420f),
+        label = "modeThumb"
+    )
+    val photoColor by animateColorAsState(
+        targetValue = if (videoMode) Color.White.copy(alpha = 0.66f) else Color(0xFF111113),
+        animationSpec = tween(200),
+        label = "modePhoto"
+    )
+    val videoColor by animateColorAsState(
+        targetValue = if (videoMode) Color(0xFF111113) else Color.White.copy(alpha = 0.66f),
+        animationSpec = tween(200),
+        label = "modeVideo"
+    )
+    // small pop when the selection changes
+    var bounce by remember { mutableIntStateOf(0) }
+    var lastVideo by remember { mutableStateOf(videoMode) }
+    LaunchedEffect(videoMode) {
+        if (videoMode != lastVideo) {
+            lastVideo = videoMode
+            bounce++
+        }
+    }
+    val pop = remember { Animatable(1f) }
+    LaunchedEffect(bounce) {
+        if (bounce == 0) return@LaunchedEffect
+        pop.snapTo(0.94f)
+        pop.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.45f, stiffness = 520f)
+        )
+    }
+    Box(
         modifier = Modifier
+            .graphicsLayer {
+                scaleX = pop.value
+                scaleY = pop.value
+            }
             .clip(RoundedCornerShape(50))
             .background(Color.White.copy(alpha = 0.10f))
             .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
-            .padding(3.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(3.dp)
     ) {
-        listOf(false to "照片", true to "视频").forEach { (isVideo, label) ->
-            val selected = videoMode == isVideo
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(if (selected) Color.White else Color.Transparent)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        enabled = enabled && !selected
-                    ) { onChange(isVideo) }
-                    .padding(horizontal = 16.dp, vertical = 5.dp)
-            ) {
-                Text(
-                    text = label,
-                    color = if (selected) Color(0xFF111113) else Color.White.copy(alpha = 0.72f),
-                    fontSize = 12.5.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1
-                )
+        // sliding white thumb
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(thumbOffset.roundToPx(), 0) }
+                .width(optionW)
+                .height(optionH)
+                .shadow(2.dp, RoundedCornerShape(50))
+                .clip(RoundedCornerShape(50))
+                .background(Color.White)
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            listOf(false to "照片", true to "视频").forEach { (isVideo, label) ->
+                val selected = videoMode == isVideo
+                Box(
+                    modifier = Modifier
+                        .width(optionW)
+                        .height(optionH)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            enabled = enabled && !selected
+                        ) { onChange(isVideo) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = if (isVideo) videoColor else photoColor,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
