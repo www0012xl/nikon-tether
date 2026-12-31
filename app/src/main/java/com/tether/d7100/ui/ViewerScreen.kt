@@ -1244,43 +1244,43 @@ private fun ViewerInfoPanel(
                             DarkInfoRow("闪光灯", it.summary)
                             DarkHairline()
                         }
-                        exifPhoto.focalLengthMm?.let {
-                            DarkInfoRow("焦距", "${Fmt.trimNumber(it, 1)} mm")
-                            DarkHairline()
+                        // short exposure values share a 3-column grid instead of one row each
+                        val exposureCells = buildList {
+                            exifPhoto.focalLengthMm?.let { add("焦距" to "${Fmt.trimNumber(it, 1)} mm") }
+                            exifPhoto.fNumber?.let { add("光圈" to "f/${Fmt.trimNumber(it, 1)}") }
+                            exifPhoto.exposureTimeSec?.let { add("快门" to Fmt.shutter(it)) }
+                            exifPhoto.iso?.let { add("ISO" to it.toString()) }
+                            exifPhoto.exposureBiasEv?.let {
+                                val txt = if (it > 0) String.format(java.util.Locale.US, "+%.1f EV", it)
+                                else String.format(java.util.Locale.US, "%.1f EV", it)
+                                add("曝光补偿" to txt)
+                            }
                         }
-                        exifPhoto.fNumber?.let {
-                            DarkInfoRow("光圈", "f/${Fmt.trimNumber(it, 1)}")
-                            DarkHairline()
-                        }
-                        exifPhoto.exposureTimeSec?.let {
-                            DarkInfoRow("快门", Fmt.shutter(it))
-                            DarkHairline()
-                        }
-                        exifPhoto.iso?.let {
-                            DarkInfoRow("ISO", it.toString())
-                            DarkHairline()
-                        }
-                        exifPhoto.exposureBiasEv?.let {
-                            val txt = if (it > 0) String.format(java.util.Locale.US, "+%.1f EV", it)
-                            else String.format(java.util.Locale.US, "%.1f EV", it)
-                            DarkInfoRow("曝光补偿", txt)
-                            DarkHairline()
+                        if (exposureCells.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            DarkInfoGrid(exposureCells, columns = 3)
+                            Spacer(Modifier.height(2.dp))
                         }
                         exifPhoto.lensModel?.let {
-                            DarkInfoRow("镜头", it)
                             DarkHairline()
+                            DarkInfoRow("镜头", it)
                         }
                         Spacer(Modifier.height(8.dp))
                         PanelSectionLabel("文件信息", white)
                     }
 
+                    Spacer(Modifier.height(4.dp))
+                    DarkInfoGrid(
+                        listOf(
+                            "格式" to group.formatLabel,
+                            "尺寸" to if (primary.width > 0 && primary.height > 0) "${primary.width} × ${primary.height}" else "—",
+                            "大小" to files.joinToString("  +  ") { "${it.kind.badge} ${Fmt.bytes(it.size)}" }
+                        ),
+                        columns = 3
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    DarkHairline()
                     DarkInfoRow("文件", files.joinToString("\n") { it.filename })
-                    DarkHairline()
-                    DarkInfoRow("格式", group.formatLabel)
-                    DarkHairline()
-                    DarkInfoRow("尺寸", if (primary.width > 0 && primary.height > 0) "${primary.width} × ${primary.height}" else "—")
-                    DarkHairline()
-                    DarkInfoRow("大小", files.joinToString("  +  ") { "${it.kind.badge} ${Fmt.bytes(it.size)}" })
                     DarkHairline()
                     DarkInfoRow("拍摄时间", Fmt.ptpDate(primary.captureDate).ifBlank { "—" })
                     DarkHairline()
@@ -1423,6 +1423,57 @@ private fun PanelSectionLabel(text: String, white: Color) {
         letterSpacing = 0.8.sp,
         modifier = Modifier.padding(bottom = 2.dp)
     )
+}
+
+/**
+ * Compact dark grid for the info sheet: each cell is a small muted caption above a bold value,
+ * separated by 1dp vertical hairlines; the last row is left-aligned when it is not full.
+ */
+@Composable
+private fun DarkInfoGrid(items: List<Pair<String, String>>, columns: Int = 3) {
+    items.chunked(columns).forEachIndexed { rowIdx, row ->
+        if (rowIdx > 0) Spacer(Modifier.height(2.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 7.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            row.forEachIndexed { idx, (label, value) ->
+                if (idx > 0) {
+                    Box(
+                        Modifier
+                            .width(1.dp)
+                            .height(30.dp)
+                            .background(Color.White.copy(alpha = 0.10f))
+                    )
+                }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .padding(start = if (idx == 0) 0.dp else 12.dp, end = 6.dp)
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 11.sp,
+                        color = Color.White.copy(alpha = 0.48f),
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = value,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = 0.95f),
+                        lineHeight = 19.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+        }
+    }
 }
 
 @Composable
