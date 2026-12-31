@@ -414,6 +414,16 @@ class CameraRepository(context: Context) {
                 thumbFailed.clear()
                 loadPropDescriptors(s)
                 appScope.launch { loadCameraSettingsInternal() }
+                // Diagnostic only: standard PTP has no external-flash brand/model property, so
+                // sweep the Nikon vendor property space once per connection to see what the body
+                // actually exposes (results in logcat tag "Tether" and filesDir/vendor_probe.txt).
+                val probeSession = s
+                if (probeSession != null) {
+                    appScope.launch {
+                        delay(2500)
+                        probeVendorProperties(probeSession)
+                    }
+                }
                 return ConnectionState.Connected(
                     model = info.model.ifBlank { "Nikon D7100" },
                     manufacturer = info.manufacturer,
@@ -491,6 +501,60 @@ class CameraRepository(context: Context) {
     }
 
     private var pollRound = 0
+
+    /**
+     * Diagnostic sweep of Nikon vendor property codes (0xD000..0xD1FF) run once after each
+     * connection. Standard PTP has no external-flash brand/model property, so this records every
+     * vendor property the body answers to: code, type, writable flag, current value, and its
+     * enumeration or range. Written to logcat (tag "Tether") and `filesDir/vendor_probe.txt`
+     * (pull with `adb shell run-as com.tether.d7100 cat files/vendor_probe.txt`). Runs in the
+     * background, yields during capture / transfer / live view and stops when the session ends.
+     */
+    private suspend fun probeVendorProperties(s: PtpSession) {
+        if (demoMode || session !== s) return
+        val found = ArrayList<String>()
+        var probed = 0
+        var slowStreak = 0
+        var aborted = false
+        for (code in 0xD000..0xD1FF) {
+            if (session !== s || _connection.value !is ConnectionState.Connected) return
+            while (heavyIo || captureBusy || liveViewActive) {
+                delay(300)
+                if (session !== s || _connection.value !is ConnectionState.Connected) return
+            }
+            val t0 = SystemClock.elapsedRealtime()
+            // single shot with a short timeout: an unsupported code must not eat the default 5 s
+            val desc = runCatching { s.getDevicePropDesc(code, timeoutMs = 400, singleShot = true) }.getOrNull()
+            probed++
+            val dt = SystemClock.elapsedRealtime() - t0
+            if (dt >= 350) slowStreak++ else slowStreak = 0
+            if (desc != null && desc.dataType != 0) {
+                val extra = when {
+                    desc.enumValues != null -> " enum=" + desc.enumValues.take(12).joinToString(",")
+                    desc.minValue != null -> " range=${desc.minValue}..${desc.maxValue} step ${desc.stepValue}"
+                    else -> ""
+                }
+                val line = "0x%04X type=0x%04X %s cur=%s%s".format(
+                    code, desc.dataType, if (desc.writable) "rw" else "ro", desc.currentValue, extra
+                )
+                found.add(line)
+                Log.i(TAG, "vendor prop $line")
+            }
+            if (probed % 16 == 0) delay(40)
+            if (slowStreak >= 6) {
+                // the body keeps timing out on unknown codes: stop instead of stalling USB
+                aborted = true
+                break
+            }
+        }
+        val report = buildString {
+            appendLine("Nikon vendor property probe: scanned $probed codes, ${found.size} answered" + if (aborted) " (aborted after 6 consecutive timeouts)" else "")
+            found.forEach { appendLine(it) }
+        }
+        runCatching { File(appContext.filesDir, "vendor_probe.txt").writeText(report) }
+        log("私有属性探测完成：扫描 $probed 个，机身应答 ${found.size} 个" + if (aborted) "（连续超时已中止）" else "" + "（详见 vendor_probe.txt / logcat）")
+        found.take(20).forEach { log("私有属性 $it") }
+    }
 
     private fun pollLens(s: PtpSession): LensState {
         var st = _lens.value

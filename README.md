@@ -6,8 +6,8 @@
 
 - 语言 / 栈：Kotlin · Jetpack Compose · 自研 PTP over USB（无第三方相机 SDK）· OpenGL ES 2.0（自写 PBR 风格 shader，无 3D 引擎依赖）
 - minSdk 29（Android 10+），targetSdk 35
-- 安装包：`../Tether-v1.7-release.apk`（约 8.1 MB，R8 压缩，debug 签名可直接安装）
-  调试 / 演示包：`../Tether-v1.7-debug.apk`（仅 debug 包带「演示模式」与「换镜头演示」）
+- 安装包：`../Tether-v1.8-release.apk`（约 8.1 MB，R8 压缩，debug 签名可直接安装）
+  调试 / 演示包：`../Tether-v1.8-debug.apk`（仅 debug 包带「演示模式」与「换镜头演示」）
 
 ## 三个 Tab
 
@@ -97,7 +97,7 @@ PTP 只提供焦距和 f-number，没有镜头型号，因此：
    ./gradlew :app:assembleRelease     # release APK（R8 压缩 + debug 签名，可直接安装）
    ```
 3. 产物在 `app/build/outputs/apk/debug/` 与 `app/build/outputs/apk/release/`；也可用 `./gradlew :app:exportReleaseApk :app:exportDebugApk` 直接复制到仓库上级目录并按版本命名（`Tether-v<versionName>-*.apk`）。
-4. **版本号**：`app/build.gradle.kts` 顶部 `appVersionCode` / `appVersionName`（当前 `8` / `1.7`），每轮发布两值一起递增；`versionCode` 必须严格增大，Android 才会当作升级安装（保留数据），系统设置里的应用版本显示 `versionName`。`settings.gradle.kts` 里优先配置了阿里云 Maven 镜像，访问 Google Maven / Maven Central 顺畅时可删掉镜像行。
+4. **版本号**：`app/build.gradle.kts` 顶部 `appVersionCode` / `appVersionName`（当前 `9` / `1.8`），每轮发布两值一起递增；`versionCode` 必须严格增大，Android 才会当作升级安装（保留数据），系统设置里的应用版本显示 `versionName`。`settings.gradle.kts` 里优先配置了阿里云 Maven 镜像，访问 Google Maven / Maven Central 顺畅时可删掉镜像行。
 
 ## 技术要点
 
@@ -136,12 +136,13 @@ app/src/main/java/com/tether/d7100/
 
 ## 验证
 
-- 53 项 JVM 单元测试通过（`PtpParsingTest` 9 + `LensCatalogTest` 5 + `GroupObjectsTest` 3 + `ExifLiteTest` 6 + `PhotoFilterTest` 12 + `LiveViewFramesTest` 6 + `GalleryDatesTest` 7 + `StackBlurTest` 5；`GalleryDatesTest`：日期/月标题格式化、按日分组、按月合并、无日期归到末尾、空输入；`StackBlurTest`：保留尺寸与 alpha、脉冲扩散到邻域、纯色不变、半径与退化尺寸安全、整体亮度保持；`ExifLiteTest` 6：闪光位域解码/编码回环/JPEG 注入后解析/APP1 位于其他段之后/大端 TIFF/截断与损坏数据不抛异常；`PhotoFilterTest`：颜色矩阵恒等/单色/鲜艳/暖调/亮度/对比度、isIdentity、Exif 拷贝回环、新预设 id 唯一/暖黑白人像偏暖/青胶片偏冷/电影扩大反差；`LiveViewFramesTest`：不同头部长度取帧/去尾部 NUL/跳过假 SOI/裁 EOI 后垃圾/拒绝损坏截断与超大负载），Android Lint 0 error，debug / release（v1.7 / code 8）构建成功；release 在模拟器启动 0 崩溃。
+- 53 项 JVM 单元测试通过（`PtpParsingTest` 9 + `LensCatalogTest` 5 + `GroupObjectsTest` 3 + `ExifLiteTest` 6 + `PhotoFilterTest` 12 + `LiveViewFramesTest` 6 + `GalleryDatesTest` 7 + `StackBlurTest` 5；`GalleryDatesTest`：日期/月标题格式化、按日分组、按月合并、无日期归到末尾、空输入；`StackBlurTest`：保留尺寸与 alpha、脉冲扩散到邻域、纯色不变、半径与退化尺寸安全、整体亮度保持；`ExifLiteTest` 6：闪光位域解码/编码回环/JPEG 注入后解析/APP1 位于其他段之后/大端 TIFF/截断与损坏数据不抛异常；`PhotoFilterTest`：颜色矩阵恒等/单色/鲜艳/暖调/亮度/对比度、isIdentity、Exif 拷贝回环、新预设 id 唯一/暖黑白人像偏暖/青胶片偏冷/电影扩大反差；`LiveViewFramesTest`：不同头部长度取帧/去尾部 NUL/跳过假 SOI/裁 EOI 后垃圾/拒绝损坏截断与超大负载），Android Lint 0 error，debug / release（v1.8 / code 9）构建成功；release 在模拟器启动 0 崩溃。
 - 闪光灯实测截图：首页闪光灯卡片（`201-flash-cards.png`）、详情页拍摄信息含「已闪光 · 强制闪光 · 回光已检测」（`202-flash-detail.png`）、下一张「未闪光 · 强制关闭」（`203-flash-detail2.png`）、视频无 EXIF 时的原样（`204-video-info.png`）；紧凑面板只露 4 行 + 底部渐变与「上滑查看更多」（`205-sheet-compact.png`）、列表内上滑滚动（`206-sheet-scrolled.png`）、滚到底提示消失（`207-sheet-bottom.png`）。
 - 最新实测截图（MuMu 实例 `127.0.0.1:16416`，1080×2400 演示模式）：机身设置三列不重复项 + 无实时/刷新角标（`262-home-option2.png`、`263-home-no-badges.png`）；上一版两列细线数据格（`260-home-hairline.png`、`261-home-hairline2.png`）；上一版两列灰瓦片（`257-home-grid.png`、`258-home-grid2.png`、`259-home-grid3.png`）；前一版 iOS 风格卡片——拍摄参数细线数据格、闪光灯行、机身设置彩色图标分组列表（`256-home-ios-cards.png`）；实时取景照片模式（`251-liveview-photo-mode.png`）、切到视频模式（`252-liveview-video-mode.png`）、录像中 REC 计时与红色停止键（`253-liveview-recording.png`）、停止后提示「录像已保存：DSC_501.MOV（3 秒，演示）」（`254-liveview-record-saved.png`）、横屏右侧 照片/视频 切换 + 对焦 + 快门（`255-liveview-landscape-modes.png`）；新录制的 MOV 出现在图库顶部「2026年12月31日 1 项」；上一轮：首页整体（黄色 Nikon 标 / D7100 / 组合光圈表盘 / 2×2 参数瓦片 / 只读机身设置 `250-home-iris-f45.png`）、实时取景里调到 f/8 后扇叶孔径收小且蓝色弧与拨钮前进（`249-home-iris-f8.png`）、上一版截图：图库标题右侧按日按月胶囊与分散日期分组（`241-library-header.png`、`242-library-days2.png`）、实时取景参数框两行（`243-liveview-params.png`）、点击 ISO 果冻放大激活（`244-liveview-iso-active.png`）、上滑后 ISO 400→3200（`245-liveview-iso-dragged.png`）、强制横屏全屏布局（`246-liveview-landscape.png`、`247-liveview-landscape-active.png`）。
 - 上一轮修复实测截图：图库按日分组标题（`230-library-days.png`）、按月分组（`231-library-months.png`）、查看页虚化背景（`232-blur-viewer.png`）、实时取景固定布局（`233-liveview-stable.png`）、取景内调参面板（`234-liveview-params.png`）、ISO 取值弹层（`235-liveview-iso-picker.png`）与写入后当前值/提示更新（`236-liveview-iso-set.png`）。
 - 实时取景与滤镜增强实测截图（MuMu 演示模式）：首页实时取景入口卡（`214-home-live-entry.png`）、实时取景页（`215-liveview.png`）、对焦中（`216-liveview-focusing.png`）与「已合焦（演示）」（`217-liveview-focused.png`）、拍完自动恢复取景并显示「已拍摄 DSC_4901.JPG」（`222-liveview-shot.png`）；滤镜面板新预设/质量三档（`218-filter-panel.png`）、长按对比原图（`219-filter-compare.png`，含「原图」角标）、「沿用上一张」（`220-filter-copy-prev.png`）、选小体积 76 导出并提示「已保存到相册：DSC_4831_sepia.jpg」（`221-filter-export.png`）。
 - 实时取景协议依据：尼康 `0x9201 StartLiveView / 0x9203 GetLiveViewImg / 0x9202 EndLiveView`、`0x90C1 AfDrive / 0x90C2 ChangeCameraMode / 0x90C8 DeviceReady`、属性 `0xD1A4 LiveViewProhibitCondition`，响应 `0xA001/0xA002/0xA003/0xA004/0xA00B`（libgphoto2 ptp.h 与开源 Nikon 驱动的通行用法）；**真机 D7100 尚未验证**。
+- **尼康私有属性探测（诊断，v1.8）**：标准 PTP 与尼康 MakerNote 都没有「外接闪光灯品牌/型号」字段（机身设备属性只有 0x500C 闪光模式），因此连接成功后 2.5s 在后台单次扫描 0xD000–0xD1FF 全部尼康私有属性：`PtpSession.getDevicePropDesc(code, timeoutMs = 400, singleShot = true)` 走 `tryOperation` 单次短超时（不发 busy 重试），连续 6 个 ≥350ms 超时即提前中止；命中项（类型/读写/当前值/枚举或范围）写入 logcat（tag `Tether`，`adb logcat -s Tether`）和 `filesDir/vendor_probe.txt`（`adb shell run-as com.tether.d7100 cat files/vendor_probe.txt`），摘要也进应用内日志。探测在拍摄/传输/实时取景时自动暂停、会话断开即停；页面暂未改，等真机结果再定是否把探到的私人属性展示到闪光灯卡。
 - 待真机复测：增量刷新/自动刷新的新照片检测、定时刷新间隔（5s）、D7100 的 `GetDevicePropDesc` 对 ISO/快门/光圈返回的可写标记与范围、实时取景帧率（60fps 取决于机身取景输出上限，本版优化了解码与发布开销）、传输失败后的自动恢复重试。
 - 真机连接排障：19:31 OpenSession 读超时→重试写超时；19:39 加 `setInterface` 后首条写也超时（已删除 `SET_INTERFACE`）；随后发现 OpenSession 用了 txId=1（尼康要求 0）已修正（`PtpSession.openSession/recover` 固定 txId=0，日志新增「连接流程 v6」标记便于确认版本）。相机被异常会话/`SET_INTERFACE` 卡住时必须先拔插 USB 或相机开关机。待真机复测。
 - 刷新实测截图：弹性下拉中途网格整体下移 + 进度环淡入（`211-elastic-pull.png`）、拉过阈值进度环填满（`212-elastic-over.png`）、松手后加载圈旋转并保持下移（`213-elastic-refreshing.png`）、结束后弹簧复位；短拉未过阈值会回弹且不触发；正常滚动/点击缩略图不受影响。演示模式 `launchCatalog` 会模拟 900ms 的 Loading 以便验证刷新态。

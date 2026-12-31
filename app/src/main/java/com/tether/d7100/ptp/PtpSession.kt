@@ -390,8 +390,16 @@ class PtpSession(private val transport: PtpUsbTransport) {
 
     // ---------------------------------------------------------------- device properties
 
-    fun getDevicePropDesc(code: Int): PtpPropDesc? {
-        val r = command(Ptp.OP_GET_DEVICE_PROP_DESC, intArrayOf(code))
+    /**
+     * @param singleShot diagnostic probes pass true with a short timeout so an unanswered vendor
+     * code costs one bounded wait instead of the default busy-retry loop.
+     */
+    fun getDevicePropDesc(code: Int, timeoutMs: Int = 5000, singleShot: Boolean = false): PtpPropDesc? {
+        val r = if (singleShot) {
+            tryOperation(Ptp.OP_GET_DEVICE_PROP_DESC, intArrayOf(code), timeoutMs)
+        } else {
+            command(Ptp.OP_GET_DEVICE_PROP_DESC, intArrayOf(code), timeoutMs)
+        }
         if (r.code != Ptp.RC_OK || r.payload == null) return null
         val rd = PtpReader(r.payload)
         val propCode = rd.u16()
