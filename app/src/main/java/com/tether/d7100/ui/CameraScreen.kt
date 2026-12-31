@@ -562,7 +562,7 @@ fun CameraScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 17.dp, bottom = 10.dp)
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 17.dp, bottom = 16.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -598,17 +598,17 @@ fun CameraScreen(
                         modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
                     )
                 } else {
-                    Spacer(Modifier.height(6.dp))
-                    settings.forEachIndexed { idx, st ->
-                        SettingInfoRow(st)
-                        if (idx < settings.lastIndex) {
-                            Box(
-                                Modifier
-                                    .padding(start = 40.dp)
-                                    .fillMaxWidth()
-                                    .height(1.dp)
-                                    .background(Hair)
-                            )
+                    Spacer(Modifier.height(13.dp))
+                    settings.chunked(2).forEachIndexed { rowIdx, pair ->
+                        if (rowIdx > 0) Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            pair.forEach { st ->
+                                SettingTile(st, Modifier.weight(1f))
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -793,19 +793,20 @@ private fun StatCell(label: String, value: String, modifier: Modifier = Modifier
     }
 }
 
-/** One row of the read-only body settings list: colored rounded-square glyph, label, value. */
+/** Compact 2-column tile: small colored glyph, muted caption above a bold value. */
 @Composable
-private fun SettingInfoRow(st: CameraSetting) {
+private fun SettingTile(st: CameraSetting, modifier: Modifier = Modifier) {
     val (icon, tint) = settingGlyph(st.code)
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 9.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(15.dp))
+            .background(Field)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(28.dp)
+                .size(26.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(tint),
             contentAlignment = Alignment.Center
@@ -814,28 +815,29 @@ private fun SettingInfoRow(st: CameraSetting) {
                 imageVector = icon,
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(17.dp)
+                modifier = Modifier.size(15.dp)
             )
         }
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = st.label,
-            fontSize = 15.sp,
-            color = Ink,
-            maxLines = 1,
-            modifier = Modifier.weight(1f)
-        )
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = st.valueText,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-            color = Sub,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = androidx.compose.ui.text.style.TextAlign.End,
-            modifier = Modifier.widthIn(max = 180.dp)
-        )
+        Spacer(Modifier.width(9.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = st.label,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = Sub,
+                maxLines = 1
+            )
+            Spacer(Modifier.height(1.dp))
+            Text(
+                text = st.valueText,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Ink,
+                letterSpacing = (-0.2).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
