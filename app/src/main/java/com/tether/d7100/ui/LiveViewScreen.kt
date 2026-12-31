@@ -218,6 +218,8 @@ fun LiveViewScreen(
     DisposableEffect(Unit) {
         GlDiag.log = { repo.note(it) }
         repo.note("进入实时取景")
+        // make sure the body settings are loaded (the boxes fall back to a read-only row otherwise)
+        repo.refreshCameraSettings()
         repo.startLiveView()
         val act = activity
         val prev = act?.requestedOrientation

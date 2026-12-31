@@ -166,6 +166,8 @@ class CameraRepository(context: Context) {
 
     // mounted-lens tracking (inferred from live focal length / aperture)
     @Volatile private var lensSpec: LensSpec? = null
+    /** Lens implied by the mounted lens' aperture range (from the FNumber descriptor). */
+    @Volatile private var lensApertureHint: LensSpec? = null
     @Volatile private var lensGen = 0
     private var lensViolations = 0
     private var lensObsMin = Double.MAX_VALUE
@@ -469,6 +471,7 @@ class CameraRepository(context: Context) {
     // ------------------------------------------------------------------ lens / live parameters
 
     private fun loadPropDescriptors(s: PtpSession) {
+        lensApertureHint = null
         for (code in LENS_PROPS) {
             val payload = runCatching { s.getDevicePropDescPayload(code) }.getOrNull()
             val desc = payload?.let { runCatching { PtpSession.parsePropDesc(it) }.getOrNull() }
@@ -483,6 +486,27 @@ class CameraRepository(context: Context) {
                     .format(code, desc.dataType, desc.getSet, desc.currentValue, desc.formFlag,
                         desc.enumValues?.size ?: 0, hex)
             )
+            if (code == Ptp.PROP_FNUMBER) {
+                // the aperture descriptor lists what the mounted lens can do: fastest aperture
+                // f/1.8 means the 50 mm prime, f/3.5+ the 18-140 zoom — tells them apart even
+                // while shooting at f/5 where focal/aperture alone are ambiguous
+                val nums = desc.enumValues?.mapNotNull { (it as? Number)?.toDouble() }?.filter { it > 0.0 }
+                val mn = nums?.minOrNull() ?: (desc.minValue as? Number)?.toDouble()?.takeIf { it > 0.0 }
+                if (mn != null) {
+                    val apMin = mn / 100.0
+                    val hint = when {
+                        apMin <= 2.8 -> LensCatalog.prime
+                        apMin >= 3.0 -> LensCatalog.zoom
+                        else -> null
+                    }
+                    lensApertureHint = hint
+                    log(
+                        "光圈描述符：最小 f/%.2f 选项=%d → 镜头判定=%s".format(
+                            apMin, desc.enumValues?.size ?: 0, hint?.name ?: "不确定"
+                        )
+                    )
+                }
+            }
         }
         // FlashMode (0x500C) is sometimes missing from the descriptor table even though a plain
         // GetDevicePropValue answers: probe it directly with the standard UINT16 type
@@ -639,7 +663,7 @@ class CameraRepository(context: Context) {
     private var demoSettings: List<CameraSetting> = emptyList()
 
     /** Reads the standard PTP body settings the camera advertises, including allowed values. */
-    private fun loadCameraSettingsInternal() {
+    private fun loadCameraSettingsInternal(retries: Int = 3) {
         if (demoMode) {
             _cameraSettings.value = demoSettings
             return
@@ -651,8 +675,16 @@ class CameraRepository(context: Context) {
         for (def in SETTING_DEFS) {
             // Ask for the descriptor directly instead of trusting DeviceInfo.properties: Nikon
             // bodies often omit standard properties there while answering GetDevicePropDesc fine.
-            val desc = runCatching { s.getDevicePropDesc(def.code) }.getOrNull() ?: continue
-            if (desc.dataType == 0) continue
+            val r = runCatching { s.getDevicePropDesc(def.code) }
+            val desc = r.getOrNull()
+            if (desc == null) {
+                log("机身设置：${def.label} (0x%04X) 描述符读取失败：${r.exceptionOrNull()?.message ?: "无响应"}".format(def.code))
+                continue
+            }
+            if (desc.dataType == 0) {
+                log("机身设置：${def.label} (0x%04X) 描述符 dataType=0".format(def.code))
+                continue
+            }
             settingDescs[def.code] = desc
             out.add(desc.toSetting(def))
         }
@@ -660,6 +692,13 @@ class CameraRepository(context: Context) {
         log("机身设置：读取到 ${out.size} 项：" + out.joinToString("，") {
             "${it.label}=${it.valueText}${if (settingDescs[it.code]?.writable == true) "[rw]" else "[ro]"}(${it.options.size}档)"
         })
+        if (out.isEmpty() && retries > 0 && _connection.value is ConnectionState.Connected && session === s) {
+            // the session is usually busy right after connecting (catalog pass): try again shortly
+            appScope.launch {
+                delay(700)
+                if (session === s) loadCameraSettingsInternal(retries - 1)
+            }
+        }
     }
 
     fun refreshCameraSettings() {
@@ -827,7 +866,8 @@ class CameraRepository(context: Context) {
             return st.copy(lensSpec = cur, lensGeneration = lensGen)
         }
         if (cur == null) {
-            val matched = LensCatalog.identify(focal, ap)
+            val hinted = lensApertureHint?.takeIf { LensCatalog.plausible(it, focal, ap) }
+            val matched = hinted ?: LensCatalog.identify(focal, ap)
             val found = matched ?: LensCatalog.generic(focal, ap)
             lensSpec = found
             lensGen += 1
@@ -843,6 +883,19 @@ class CameraRepository(context: Context) {
             return st.copy(lensSpec = found, lensGeneration = lensGen)
         }
         if (LensCatalog.plausible(cur, focal, ap)) {
+            // focal/aperture fit the current lens, but the aperture descriptor may say the
+            // mounted lens is a different one (e.g. 50 mm f/1.8 shot at f/5 also fits the zoom)
+            val hinted = lensApertureHint
+            if (hinted != null && hinted.id != cur.id && LensCatalog.plausible(hinted, focal, ap)) {
+                lensSpec = hinted
+                lensGen += 1
+                lensViolations = 0
+                lensObsMin = focal
+                lensObsMax = focal
+                saveLastLens(hinted)
+                log("按镜头光圈范围切换镜头：${cur.name} → ${hinted.name}（${"%.2f".format(focal)}mm f/${"%.2f".format(ap)}）")
+                return st.copy(lensSpec = hinted, lensGeneration = lensGen)
+            }
             lensViolations = 0
             if (focal < lensObsMin) lensObsMin = focal
             if (focal > lensObsMax) lensObsMax = focal
@@ -854,7 +907,8 @@ class CameraRepository(context: Context) {
             return st.copy(lensSpec = cur, lensGeneration = lensGen)
         }
         lensViolations = 0
-        val matched = LensCatalog.identify(focal, ap)
+        val hinted = lensApertureHint?.takeIf { LensCatalog.plausible(it, focal, ap) }
+        val matched = hinted ?: LensCatalog.identify(focal, ap)
         val found = matched ?: LensCatalog.generic(focal, ap)
         if (found.id == cur.id) {
             return st.copy(lensSpec = cur, lensGeneration = lensGen)
@@ -1051,6 +1105,7 @@ class CameraRepository(context: Context) {
                 val addSet = added.toHashSet()
                 var fresh = existing.filter { it.handle in remote && it.handle !in addSet }
                 var addedObjects = 0
+                val addedNames = ArrayList<String>()
                 for (h in added) {
                     try {
                         var obj = s.getObjectInfo(h).toCameraObject()
@@ -1059,6 +1114,7 @@ class CameraRepository(context: Context) {
                             if (PhotoDates.day(obj.dateRaw) == null) obj = recordCaptureTime(obj)
                             fresh = listOf(obj) + fresh
                             addedObjects++
+                            addedNames.add("${obj.filename}#${obj.handle}")
                         }
                     } catch (_: PtpException) {
                     }
@@ -1066,7 +1122,7 @@ class CameraRepository(context: Context) {
                 if (addedObjects > 0 || removed.isNotEmpty()) {
                     fresh = sortedByNewest(fresh)
                     _objects.value = fresh
-                    log("增量刷新：新增 $addedObjects，移除 ${removed.size}，当前 ${fresh.size} 个文件")
+                    log("增量刷新：新增 $addedObjects（${addedNames.joinToString("，")}），移除 ${removed.size}，当前 ${fresh.size} 个文件")
                     runCatching { _storage.value = s.getStorageInfo(storageId) }
                 }
                 _catalog.value = CatalogState.Loaded(fresh.size)
@@ -2259,6 +2315,9 @@ class CameraRepository(context: Context) {
             var ioFailures = 0
             var lastSettingPollAt = 0L
             var movieProbeLogged = false
+            // photo/movie lever: verdict from 0xD0A4 bit 13 (kept for the frame-aspect fallback)
+            var movieByCond: Boolean? = null
+            var lastCondRaw: Long? = null
             // frame-rate diagnosis: time spent waiting for a frame, decoding it and polling the
             // body settings, logged once per ~4 s so a low fps can be attributed to the camera,
             // the decoder or our own polling (state snapshot also carries fps in live=...)
@@ -2293,13 +2352,18 @@ class CameraRepository(context: Context) {
                     if (recCond != null) {
                         movieProbeLogged = true
                         val onMovieDial = (recCond and (1L shl 13)) == 0L
-                        if (_cameraVideoMode.value != onMovieDial) {
-                            _cameraVideoMode.value = onMovieDial
-                            log("机身照片/视频档变化：0xD0A4=0x%08X → %s".format(recCond, if (onMovieDial) "视频档" else "照片档"))
+                        movieByCond = onMovieDial
+                        if (lastCondRaw != recCond) {
+                            lastCondRaw = recCond
+                            log(
+                                "0xD0A4=0x%08X bit13=%d → %s".format(
+                                    recCond, (recCond ushr 13) and 1L, if (onMovieDial) "视频档(按位判断)" else "照片档(按位判断)"
+                                )
+                            )
                         }
                     } else if (!movieProbeLogged) {
                         movieProbeLogged = true
-                        log("无法读取 0xD0A4（MovieRecProhibitCondition），照片/视频档需手动切换")
+                        log("无法读取 0xD0A4（MovieRecProhibitCondition），改用实时取景画面比例判断照片/视频档")
                     }
                     perfPollMs += SystemClock.elapsedRealtime() - pollT0
                 }
@@ -2343,6 +2407,27 @@ class CameraRepository(context: Context) {
                                 frameBufs[frameSlot] = bmp
                                 count++
                                 perfFrames++
+                                // photo/movie lever: in movie mode the D7100 live-view JPEG is 16:9
+                                // (≈1.78), in photo mode 3:2 (≈1.51). The frame shape is the more
+                                // reliable signal; 0xD0A4 bit 13 is the fallback.
+                                val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+                                val byFrame: Boolean? = when {
+                                    ratio >= 1.65f -> true
+                                    ratio <= 1.56f -> false
+                                    else -> null
+                                }
+                                val decided = byFrame ?: movieByCond
+                                if (decided != null && _cameraVideoMode.value != decided) {
+                                    _cameraVideoMode.value = decided
+                                    log(
+                                        "机身照片/视频档切换：%s（帧 ${bmp.width}×${bmp.height} 比例 %.2f → %s，0xD0A4 → %s）".format(
+                                            if (decided) "视频档" else "照片档",
+                                            ratio,
+                                            byFrame?.let { if (it) "视频" else "照片" } ?: "不确定",
+                                            movieByCond?.let { if (it) "视频" else "照片" } ?: "不可用"
+                                        )
+                                    )
+                                }
                                 // record the body's live-view JPEG size once (the frame size is
                                 // fixed by the camera firmware, 0x9203 takes no parameter)
                                 if (count == 1) log("实时取景首帧：${bmp.width}×${bmp.height} JPEG ${jpeg.size} 字节")
@@ -2858,7 +2943,7 @@ class CameraRepository(context: Context) {
                     return@launch
                 }
                 _capture.value = CaptureState.Captured(obj.handle, obj.filename)
-                log("拍摄完成：${obj.filename} (${Fmt.bytes(obj.size)})")
+                log("拍摄完成：${obj.filename} #${obj.handle} (${Fmt.bytes(obj.size)})")
                 if (_autoSave.value) {
                     enqueueTransfer(listOf(obj))
                 }
