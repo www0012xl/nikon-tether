@@ -8,8 +8,8 @@ plugins {
 
 // Bump both values for every published round: versionCode must strictly increase so Android
 // accepts the APK as an upgrade, versionName is what the system settings screen shows.
-val appVersionCode = 17
-val appVersionName = "2.6"
+val appVersionCode = 18
+val appVersionName = "2.7"
 
 android {
     namespace = "com.tether.d7100"

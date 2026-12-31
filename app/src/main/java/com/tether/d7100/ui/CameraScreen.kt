@@ -128,7 +128,6 @@ fun CameraScreen(
     onOpenLogs: () -> Unit = {},
     playStageIntro: Boolean = true,
     onStageIntroPlayed: () -> Unit = {},
-    tabActive: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     // Polling of lens / flash / body-setting values only runs while this screen is visible and
@@ -161,8 +160,10 @@ fun CameraScreen(
                 .align(Alignment.TopCenter)
                 .widthIn(max = ContentMaxWidth)
                 .fillMaxWidth()
-                .verticalScroll(scrollState, enabled = !stageTouching)
+                // status bar padding sits OUTSIDE the scroll so scrolled content is clipped below
+                // the status bar instead of sliding underneath the clock / icons
                 .statusBarsPadding()
+                .verticalScroll(scrollState, enabled = !stageTouching)
                 .padding(bottom = 112.dp)
         ) {
             Spacer(Modifier.height(8.dp))
@@ -312,7 +313,6 @@ fun CameraScreen(
                     onTouchActive = { stageTouching = it },
                     playEntrance = playStageIntro,
                     onEntranceFinished = onStageIntroPlayed,
-                    visible = tabActive,
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1.68f)
@@ -1080,7 +1080,6 @@ private fun CameraStage3D(
     onTouchActive: (Boolean) -> Unit,
     playEntrance: Boolean = false,
     onEntranceFinished: () -> Unit = {},
-    visible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     var toastVisible by remember { mutableStateOf(false) }
@@ -1106,7 +1105,6 @@ private fun CameraStage3D(
             onTouchActive = onTouchActive,
             playEntrance = playEntrance,
             onEntranceFinished = onEntranceFinished,
-            visible = visible,
             modifier = Modifier.fillMaxSize()
         )
 

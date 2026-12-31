@@ -3,11 +3,19 @@ package com.tether.d7100.ui
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.VelocityTracker
 import android.view.View
 import android.view.animation.DecelerateInterpolator
@@ -286,6 +294,154 @@ void main() {
     gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0);
 }
 """
+
+/**
+ * GLSurfaceView replacement built on [TextureView]: the GL output is composited like a normal
+ * View, so Compose transitions (slide / fade / alpha / clipping) move it together with the rest
+ * of the page and sibling pages can cover it. A SurfaceView is composited on its own layer,
+ * which leaves the GL frame behind during tab transitions and exposes a white box when faded.
+ */
+class GlTextureView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
+
+    var renderer: GLSurfaceView.Renderer? = null
+
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var eglConfig: android.opengl.EGLConfig? = null
+
+    @Volatile private var dirty = true
+
+    init {
+        isOpaque = true
+        surfaceTextureListener = this
+    }
+
+    /** Safe from any thread; renders one frame on the GL thread. */
+    fun requestRender() {
+        dirty = true
+        handler?.post { renderFrame() }
+    }
+
+    fun onResume() {}
+
+    fun onPause() {
+        stopRenderThread()
+    }
+
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        startRenderThread(surface, width, height)
+    }
+
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        val h = handler ?: return
+        h.post {
+            if (eglSurface === EGL14.EGL_NO_SURFACE) return@post
+            try {
+                surface.setDefaultBufferSize(width, height)
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                renderer?.onSurfaceChanged(null, width, height)
+                dirty = true
+                renderFrame()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        stopRenderThread()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+
+    private fun startRenderThread(surface: SurfaceTexture, width: Int, height: Int) {
+        stopRenderThread()
+        val t = HandlerThread("TetherGL")
+        t.start()
+        thread = t
+        val h = Handler(t.looper)
+        handler = h
+        h.post {
+            if (handler !== h) return@post
+            initEgl(surface, width, height)
+        }
+    }
+
+    private fun initEgl(surface: SurfaceTexture, width: Int, height: Int) {
+        try {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            val version = IntArray(2)
+            EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+            val configAttrs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, 16,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_NONE
+            )
+            val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
+            val count = IntArray(1)
+            EGL14.eglChooseConfig(eglDisplay, configAttrs, 0, configs, 0, 1, count, 0)
+            eglConfig = configs[0]
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
+            )
+            surface.setDefaultBufferSize(width, height)
+            eglSurface = EGL14.eglCreateWindowSurface(
+                eglDisplay, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0
+            )
+            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            renderer?.onSurfaceCreated(null, null)
+            renderer?.onSurfaceChanged(null, width, height)
+            dirty = true
+            renderFrame()
+        } catch (t: Throwable) {
+            android.util.Log.w("Tether", "GL init failed: ${t.message}")
+        }
+    }
+
+    private fun renderFrame() {
+        if (eglSurface === EGL14.EGL_NO_SURFACE || !dirty) return
+        dirty = false
+        try {
+            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            renderer?.onDrawFrame(null)
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        } catch (t: Throwable) {
+            android.util.Log.w("Tether", "GL frame failed: ${t.message}")
+        }
+    }
+
+    private fun stopRenderThread() {
+        val h = handler ?: return
+        handler = null
+        val t = thread
+        thread = null
+        h.post {
+            try {
+                if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                    if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                    if (eglContext !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    EGL14.eglReleaseThread()
+                    EGL14.eglTerminate(eglDisplay)
+                }
+            } catch (_: Throwable) {
+            }
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglSurface = EGL14.EGL_NO_SURFACE
+            eglContext = EGL14.EGL_NO_CONTEXT
+        }
+        t?.quitSafely()
+    }
+}
 
 private data class LensRequest(val key: String?, val animate: Boolean)
 
@@ -903,7 +1059,7 @@ class Camera3DRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
 private class SpinTouchListener(
     private val renderer: Camera3DRenderer,
-    private val view: GLSurfaceView,
+    private val view: GlTextureView,
     private val onTouchActive: (Boolean) -> Unit
 ) : View.OnTouchListener {
 
@@ -1003,19 +1159,14 @@ fun Camera3DView(
     modifier: Modifier = Modifier,
     onTouchActive: (Boolean) -> Unit = {},
     playEntrance: Boolean = false,
-    onEntranceFinished: () -> Unit = {},
-    visible: Boolean = true
+    onEntranceFinished: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val renderer = remember { Camera3DRenderer(context) }
     val glView = remember {
-        GLSurfaceView(context).apply {
-            setEGLContextClientVersion(2)
-            setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-            preserveEGLContextOnPause = true
-            setRenderer(renderer)
-            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-            setOnTouchListener(SpinTouchListener(renderer, this) { active -> onTouchActive(active) })
+        GlTextureView(context).also { v ->
+            v.renderer = renderer
+            v.setOnTouchListener(SpinTouchListener(renderer, v) { active -> onTouchActive(active) })
         }
     }
     renderer.requestRender = { glView.requestRender() }
@@ -1055,16 +1206,5 @@ fun Camera3DView(
         appliedGeneration = lensGeneration
     }
 
-    // GLSurfaceView is a SurfaceView: its surface is composited outside the Compose layer, so
-    // tab transitions (slide/fade) would leave the GL frame "burned in" at its old position.
-    // Hide the surface as soon as the camera tab is no longer active, show it again on return.
-    AndroidView(
-        factory = { glView },
-        modifier = modifier.fillMaxSize(),
-        update = { v ->
-            val target = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
-            if (v.visibility != target) v.visibility = target
-            if (visible) renderer.requestRender?.invoke()
-        }
-    )
+    AndroidView(factory = { glView }, modifier = modifier.fillMaxSize())
 }
