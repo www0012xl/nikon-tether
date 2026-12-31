@@ -64,7 +64,6 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
-import androidx.compose.material.icons.rounded.FilterFrames
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -124,9 +123,6 @@ import androidx.compose.ui.platform.LocalContext
 import com.tether.d7100.util.ExifLite
 import com.tether.d7100.util.FilterSpec
 import com.tether.d7100.util.Fmt
-import com.tether.d7100.util.FrameSpec
-import com.tether.d7100.util.FrameStyle
-import com.tether.d7100.util.PhotoFrames
 import com.tether.d7100.util.PhotoFilters
 import com.tether.d7100.util.StackBlur
 import java.io.File
@@ -165,17 +161,6 @@ fun ViewerScreen(
     val previews = remember { mutableStateMapOf<Int, ImageBitmap>() }
     val blurs = remember { mutableStateMapOf<Int, ImageBitmap>() }
     var showInfo by remember { mutableStateOf(false) }
-    // Downward swipe needs to be done twice to leave the preview (prevents accidental exits):
-    // the first one shows a hint pill, a second one within 2.5 s actually closes the viewer.
-    var exitHint by remember { mutableStateOf(false) }
-    var exitArmedAt by remember { mutableStateOf(0L) }
-    LaunchedEffect(exitHint) {
-        if (exitHint) {
-            delay(2500)
-            exitHint = false
-            exitArmedAt = 0L
-        }
-    }
     // per-photo look; the filter panel edits the photo on screen
     val filters = remember { mutableStateMapOf<Int, FilterSpec>() }
     var filterOpen by remember { mutableStateOf(false) }
@@ -184,54 +169,12 @@ fun ViewerScreen(
     var filterQuality by rememberSaveable { mutableIntStateOf(92) }
     val filterScope = rememberCoroutineScope()
 
-    // ---- frame watermark panel: brand / model / params are remembered between photos
-    val ctx = LocalContext.current
-    val framePrefs = remember { ctx.getSharedPreferences("frame_prefs", Context.MODE_PRIVATE) }
-    var frameOpen by remember { mutableStateOf(false) }
-    var frameBusy by remember { mutableStateOf(false) }
-    var frameMsg by remember { mutableStateOf<String?>(null) }
-    var frameSpec by remember {
-        val savedStyle = runCatching { FrameStyle.valueOf(framePrefs.getString("style", "BLUR") ?: "BLUR") }
-            .getOrDefault(FrameStyle.BLUR)
-        mutableStateOf(
-            FrameSpec(
-                style = savedStyle,
-                brand = framePrefs.getString("brand", null) ?: "NIKON",
-                model = framePrefs.getString("model", null) ?: "D7100",
-                params = framePrefs.getString("params", null) ?: ""
-            )
-        )
-    }
-    fun persistFrame(sp: FrameSpec) {
-        framePrefs.edit()
-            .putString("style", sp.style.name)
-            .putString("brand", sp.brand)
-            .putString("model", sp.model)
-            .putString("params", sp.params)
-            .apply()
-    }
-
     val currentGroup = groups[pagerState.currentPage.coerceIn(0, groups.size - 1)]
     val currentHandle = currentGroup.primary.handle
     LaunchedEffect(currentHandle) {
         filterOpen = false
         filterMsg = null
-        frameOpen = false
-        frameMsg = null
         repo.note("查看照片：${currentGroup.baseName}（${currentGroup.formatLabel}）")
-        // frame defaults: parameters from EXIF unless the user saved their own; date from capture time
-        val exif = runCatching { repo.loadPhotoExif(currentGroup.primary) }.getOrNull()
-        val autoParams = buildList {
-            exif?.focalLengthMm?.let { add("${Fmt.trimNumber(it, 1)}mm") }
-            exif?.fNumber?.let { add("f/${Fmt.trimNumber(it, 1)}") }
-            exif?.exposureTimeSec?.let { add(Fmt.shutter(it)) }
-            exif?.iso?.let { add("ISO $it") }
-        }.joinToString("  ")
-        val savedParams = framePrefs.getString("params", null)?.takeIf { it.isNotBlank() }
-        frameSpec = frameSpec.copy(
-            params = savedParams ?: autoParams,
-            date = PhotoFrames.formatCaptureDate(currentGroup.primary.captureDate).ifBlank { frameSpec.date }
-        )
     }
     // nearest earlier page that already carries a non-default look, offered as "沿用上一张"
     val prevFilter: FilterSpec? = run {
@@ -297,53 +240,36 @@ fun ViewerScreen(
                 blurs = blurs,
                 filter = filters[g.primary.handle] ?: FilterSpec(),
                 isActive = pagerState.currentPage == page && !showInfo,
-                onSwipeUp = { if (!showInfo && !filterOpen && !frameOpen) showInfo = true },
+                onSwipeUp = { if (!showInfo && !filterOpen) showInfo = true },
                 onSwipeDown = {
-                    // one downward swipe closes an open sheet (parameters, filters, frame); with
-                    // nothing open it arms the exit and a second swipe within 2.5 s leaves
-                    if (showInfo) {
-                        showInfo = false
-                        exitHint = false
-                    } else if (filterOpen) {
-                        filterOpen = false
-                        exitHint = false
-                    } else if (frameOpen) {
-                        frameOpen = false
-                        exitHint = false
-                    } else {
-                        val now = System.currentTimeMillis()
-                        if (exitHint && now - exitArmedAt <= 2500L) {
-                            onBack()
-                        } else {
-                            exitArmedAt = now
-                            exitHint = true
-                        }
-                    }
+                    // one downward swipe closes an open sheet (parameters, filters);
+                    // with nothing open the same swipe leaves the full-screen preview
+                    if (showInfo) showInfo = false
+                    else if (filterOpen) filterOpen = false
+                    else onBack()
                 }
             )
         }
 
-        // ---- first-swipe hint for the two-swipe exit
+        // ---- modal scrim while a sheet (parameters / filters) is open: blocks every touch
+        // outside the sheet and a tap outside closes the sheet
         AnimatedVisibility(
-            visible = exitHint,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            visible = showInfo || filterOpen,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.fillMaxSize()
         ) {
             Box(
                 modifier = Modifier
-                    .navigationBarsPadding()
-                    .padding(bottom = 54.dp)
-                    .background(Color.Black.copy(alpha = 0.66f), RoundedCornerShape(50))
-                    .padding(horizontal = 16.dp, vertical = 9.dp)
-            ) {
-                Text(
-                    text = "再下滑一次退出",
-                    color = Color.White,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
+                    .fillMaxSize()
+                    .background(Color.Transparent)
+                    .pointerInput(Unit) {
+                        detectTapGestures {
+                            if (showInfo) showInfo = false
+                            else if (filterOpen) filterOpen = false
+                        }
+                    }
+            )
         }
 
         // ---- top bar
@@ -389,24 +315,7 @@ fun ViewerScreen(
                 )
             }
             if (currentGroup.primary.kind != ObjectKind.VIDEO) {
-                Pressable(onClick = { frameOpen = !frameOpen; filterOpen = false; frameMsg = null }, scaleDown = 0.9f) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .background(Color.Black.copy(alpha = 0.36f), CircleShape)
-                            .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FilterFrames,
-                            contentDescription = "边框水印",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                Pressable(onClick = { filterOpen = !filterOpen; frameOpen = false; filterMsg = null }, scaleDown = 0.9f) {
+                Pressable(onClick = { filterOpen = !filterOpen; filterMsg = null }, scaleDown = 0.9f) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)
@@ -440,7 +349,7 @@ fun ViewerScreen(
 
         // ---- hint when the parameter sheet is hidden
         AnimatedVisibility(
-            visible = !showInfo && !filterOpen && !frameOpen,
+            visible = !showInfo && !filterOpen,
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(140)),
             modifier = Modifier
@@ -464,8 +373,8 @@ fun ViewerScreen(
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = if (currentGroup.video != null && currentGroup.jpg == null && currentGroup.raw == null)
-                        "点击播放 / 暂停 · 上滑查看参数 · 下滑两次退出"
-                    else "上滑查看参数 · 左右滑动切换 · 下滑两次退出",
+                        "点击播放 / 暂停 · 上滑查看参数 · 下滑退出"
+                    else "上滑查看参数 · 左右滑动切换 · 下滑退出",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
@@ -524,34 +433,6 @@ fun ViewerScreen(
             )
         }
 
-        // ---- frame watermark panel
-        AnimatedVisibility(
-            visible = frameOpen,
-            enter = slideInVertically(
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-            ) { it } + fadeIn(tween(200)),
-            exit = slideOutVertically(tween(240)) { it } + fadeOut(tween(160)),
-            modifier = Modifier.align(Alignment.BottomCenter)
-        ) {
-            FramePanel(
-                preview = previews[currentHandle],
-                spec = frameSpec,
-                busy = frameBusy,
-                message = frameMsg,
-                onChange = { sp -> frameSpec = sp; frameMsg = null; persistFrame(sp) },
-                onSave = {
-                    val obj = currentGroup.primary
-                    frameBusy = true
-                    frameMsg = null
-                    filterScope.launch {
-                        val res = runCatching { repo.exportFramedCopy(obj, frameSpec) }
-                        frameBusy = false
-                        frameMsg = res.map { "已保存到相册：$it" }.getOrElse { "保存失败：${it.message ?: "请重试"}" }
-                    }
-                },
-                onClose = { frameOpen = false }
-            )
-        }
     }
 }
 

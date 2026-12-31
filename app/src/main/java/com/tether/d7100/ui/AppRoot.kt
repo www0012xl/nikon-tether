@@ -141,9 +141,8 @@ fun AppRoot(repo: CameraRepository) {
                     AnimatedContent(
                         targetState = tab,
                         transitionSpec = {
-                            // cross-fade between tabs (the 3D view is a TextureView now, so it fades
-                            // together with the rest of the page instead of flashing)
-                            fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                            // fade the incoming tab in; the old tab disappears immediately (no fade-out)
+                            fadeIn(tween(240)) togetherWith androidx.compose.animation.ExitTransition.None
                         },
                         label = "tabs"
                     ) { t ->
