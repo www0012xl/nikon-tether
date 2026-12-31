@@ -1072,11 +1072,6 @@ private fun CameraStage3D(
 ) {
     var toastVisible by remember { mutableStateOf(false) }
     var toastText by remember { mutableStateOf("") }
-    // entrance: the model fades in while scaling up and rising from below (once per appearance)
-    val stageEnter = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        stageEnter.animateTo(1f, tween(durationMillis = 780, easing = FastOutSlowInEasing))
-    }
     // rememberSaveable so simply returning to the tab does not replay the "lens changed" toast
     var lastSeenGeneration by rememberSaveable { mutableIntStateOf(lensGeneration) }
     LaunchedEffect(lensGeneration, lensSpec?.id) {
@@ -1096,16 +1091,8 @@ private fun CameraStage3D(
             lensSpec = lensSpec,
             lensGeneration = lensGeneration,
             onTouchActive = onTouchActive,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val p = stageEnter.value
-                    alpha = p
-                    val sc = 0.82f + 0.18f * p
-                    scaleX = sc
-                    scaleY = sc
-                    translationY = (1f - p) * 46.dp.toPx()
-                }
+            playEntrance = true,
+            modifier = Modifier.fillMaxSize()
         )
 
         // debug: cycle between the two modelled lenses and the body cap

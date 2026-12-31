@@ -295,6 +295,13 @@ class Camera3DRenderer(private val context: Context) : GLSurfaceView.Renderer {
     @Volatile var pitch: Float = REST_PITCH
     var requestRender: (() -> Unit)? = null
 
+    /**
+     * Entrance progress (0 = start, 1 = settled). Applied to the model matrix instead of a view
+     * level alpha/scale: GLSurfaceView is a SurfaceView, so Compose alpha on it exposes a white
+     * rectangle around the GL canvas.
+     */
+    @Volatile var entrance: Float = 1f
+
     private var program = 0
     private var aPos = 0
     private var aNormal = 0
@@ -595,6 +602,15 @@ class Camera3DRenderer(private val context: Context) : GLSurfaceView.Renderer {
         Matrix.setRotateM(rotX, 0, pitch, 1f, 0f, 0f)
         Matrix.setRotateM(rotY, 0, yaw, 0f, 1f, 0f)
         Matrix.multiplyMM(mModel, 0, rotX, 0, rotY, 0)
+
+        // entrance: the camera rises from below while scaling up
+        val ent = entrance.coerceIn(0f, 1f)
+        if (ent < 1f) {
+            val sc = 0.86f + 0.14f * ent
+            Matrix.scaleM(mModel, 0, sc, sc, sc)
+            Matrix.translateM(mModel, 0, 0f, -(1f - ent) * 0.48f, 0f)
+            requestRender?.invoke()
+        }
 
         if (fbo != 0) {
             // 1) scene -> offscreen target
@@ -985,7 +1001,8 @@ fun Camera3DView(
     lensSpec: LensSpec?,
     lensGeneration: Int,
     modifier: Modifier = Modifier,
-    onTouchActive: (Boolean) -> Unit = {}
+    onTouchActive: (Boolean) -> Unit = {},
+    playEntrance: Boolean = false
 ) {
     val context = LocalContext.current
     val renderer = remember { Camera3DRenderer(context) }
@@ -1004,6 +1021,24 @@ fun Camera3DView(
     DisposableEffect(glView) {
         glView.onResume()
         onDispose { glView.onPause() }
+    }
+
+    // entrance animation: drive the renderer's model transform frame by frame (easeOutCubic)
+    LaunchedEffect(Unit) {
+        if (!playEntrance) return@LaunchedEffect
+        renderer.entrance = 0f
+        renderer.requestRender?.invoke()
+        val start = android.os.SystemClock.uptimeMillis()
+        while (true) {
+            val t = ((android.os.SystemClock.uptimeMillis() - start) / 720f).coerceIn(0f, 1f)
+            val eased = 1f - (1f - t) * (1f - t) * (1f - t)
+            renderer.entrance = eased
+            renderer.requestRender?.invoke()
+            if (t >= 1f) break
+            kotlinx.coroutines.delay(16)
+        }
+        renderer.entrance = 1f
+        renderer.requestRender?.invoke()
     }
 
     var appliedGeneration by remember { mutableIntStateOf(-1) }
