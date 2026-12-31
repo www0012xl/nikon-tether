@@ -1003,7 +1003,8 @@ fun Camera3DView(
     modifier: Modifier = Modifier,
     onTouchActive: (Boolean) -> Unit = {},
     playEntrance: Boolean = false,
-    onEntranceFinished: () -> Unit = {}
+    onEntranceFinished: () -> Unit = {},
+    visible: Boolean = true
 ) {
     val context = LocalContext.current
     val renderer = remember { Camera3DRenderer(context) }
@@ -1054,5 +1055,16 @@ fun Camera3DView(
         appliedGeneration = lensGeneration
     }
 
-    AndroidView(factory = { glView }, modifier = modifier.fillMaxSize())
+    // GLSurfaceView is a SurfaceView: its surface is composited outside the Compose layer, so
+    // tab transitions (slide/fade) would leave the GL frame "burned in" at its old position.
+    // Hide the surface as soon as the camera tab is no longer active, show it again on return.
+    AndroidView(
+        factory = { glView },
+        modifier = modifier.fillMaxSize(),
+        update = { v ->
+            val target = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
+            if (v.visibility != target) v.visibility = target
+            if (visible) renderer.requestRender?.invoke()
+        }
+    )
 }

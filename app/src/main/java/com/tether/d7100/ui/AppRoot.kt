@@ -141,11 +141,17 @@ fun AppRoot(repo: CameraRepository) {
                     AnimatedContent(
                         targetState = tab,
                         transitionSpec = {
-                            val dir = if (targetState > initialState) 1 else -1
-                            (slideInHorizontally(
-                                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-                            ) { it * dir / 5 } + fadeIn(tween(240))) togetherWith
-                                (slideOutHorizontally(animationSpec = tween(200)) { -it * dir / 6 } + fadeOut(tween(160)))
+                            // Any transition involving the camera tab uses a plain cross-fade: the
+                            // 3D GL surface cannot follow slide transforms and would smear.
+                            if (initialState == TAB_CAMERA || targetState == TAB_CAMERA) {
+                                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                            } else {
+                                val dir = if (targetState > initialState) 1 else -1
+                                (slideInHorizontally(
+                                    animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+                                ) { it * dir / 5 } + fadeIn(tween(240))) togetherWith
+                                    (slideOutHorizontally(animationSpec = tween(200)) { -it * dir / 6 } + fadeOut(tween(160)))
+                            }
                         },
                         label = "tabs"
                     ) { t ->
@@ -164,7 +170,8 @@ fun AppRoot(repo: CameraRepository) {
                                 onHomeVisible = { repo.setHomePollActive(it) },
                                 onOpenLogs = { logsOpen = true },
                                 playStageIntro = !stageIntroPlayed,
-                                onStageIntroPlayed = { stageIntroPlayed = true }
+                                onStageIntroPlayed = { stageIntroPlayed = true },
+                                tabActive = tab == TAB_CAMERA
                             )
 
                             TAB_LIBRARY -> LibraryScreen(

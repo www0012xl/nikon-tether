@@ -128,6 +128,7 @@ fun CameraScreen(
     onOpenLogs: () -> Unit = {},
     playStageIntro: Boolean = true,
     onStageIntroPlayed: () -> Unit = {},
+    tabActive: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     // Polling of lens / flash / body-setting values only runs while this screen is visible and
@@ -213,7 +214,7 @@ fun CameraScreen(
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(18.dp))
 
             // ============================================================ hero: dark studio card
             val heroShape = RoundedCornerShape(30.dp)
@@ -234,7 +235,7 @@ fun CameraScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 22.dp, end = 16.dp, top = 18.dp),
+                        .padding(start = 22.dp, end = 16.dp, top = 20.dp),
                     verticalAlignment = Alignment.Top
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -269,7 +270,7 @@ fun CameraScreen(
                                 )
                             }
                         }
-                        Spacer(Modifier.height(7.dp))
+                        Spacer(Modifier.height(9.dp))
                         Text(
                             text = modelDisplay,
                             fontSize = 36.sp,
@@ -311,16 +312,17 @@ fun CameraScreen(
                     onTouchActive = { stageTouching = it },
                     playEntrance = playStageIntro,
                     onEntranceFinished = onStageIntroPlayed,
+                    visible = tabActive,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(1.72f)
+                        .aspectRatio(1.68f)
                 )
 
                 // hero footer: mounted lens (or body cap) + firmware
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 22.dp, end = 22.dp, top = 2.dp, bottom = 18.dp),
+                        .padding(start = 22.dp, end = 22.dp, top = 6.dp, bottom = 20.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -1078,6 +1080,7 @@ private fun CameraStage3D(
     onTouchActive: (Boolean) -> Unit,
     playEntrance: Boolean = false,
     onEntranceFinished: () -> Unit = {},
+    visible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     var toastVisible by remember { mutableStateOf(false) }
@@ -1103,6 +1106,7 @@ private fun CameraStage3D(
             onTouchActive = onTouchActive,
             playEntrance = playEntrance,
             onEntranceFinished = onEntranceFinished,
+            visible = visible,
             modifier = Modifier.fillMaxSize()
         )
 
