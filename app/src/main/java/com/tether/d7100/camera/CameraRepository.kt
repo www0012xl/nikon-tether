@@ -634,7 +634,9 @@ class CameraRepository(context: Context) {
             out.add(desc.toSetting(def))
         }
         _cameraSettings.value = out
-        log("机身设置：读取到 ${out.size} 项：" + out.joinToString("，") { "${it.label}=${it.valueText}${if (it.editable) "（可调）" else ""}" })
+        log("机身设置：读取到 ${out.size} 项：" + out.joinToString("，") {
+            "${it.label}=${it.valueText}${if (settingDescs[it.code]?.writable == true) "[rw]" else "[ro]"}"
+        })
     }
 
     fun refreshCameraSettings() {
@@ -677,12 +679,12 @@ class CameraRepository(context: Context) {
             return@withContext Result.success(optLabel)
         }
         val desc = settingDescs[code] ?: return@withContext Result.failure(Exception("尚未读取到该设置"))
-        if (!desc.writable) return@withContext Result.failure(Exception("机身把该项标为只读"))
         val s = session ?: return@withContext Result.failure(Exception("相机未连接"))
         try {
+            if (!desc.writable) log("设置 ${def.label}：描述符标为只读，仍尝试写入 $newValue")
             val r = s.setDevicePropValue(code, desc.dataType, newValue)
             if (r.code != Ptp.RC_OK) {
-                log("设置 ${def.label} 失败：${Ptp.responseName(r.code)}")
+                log("设置 ${def.label} 失败：0x%04X %s".format(r.code, Ptp.responseName(r.code)))
                 val msg = when (r.code) {
                     Ptp.RC_ACCESS_DENIED -> "机身拒绝修改（当前拍摄模式或机身开关不允许）"
                     Ptp.RC_DEVICE_BUSY -> "相机忙，请稍后再试"
@@ -954,7 +956,7 @@ class CameraRepository(context: Context) {
                         if (session !== s || _connection.value !is ConnectionState.Connected) return
                     }
                     try {
-                        s.getObjectInfo(h).toCameraObject()?.let { out.add(it) }
+                        s.getObjectInfo(h).toCameraObject()?.let { out.add(applyStoredCaptureTime(it)) }
                     } catch (_: PtpException) {
                         // object disappeared or is unreadable: skip it
                     }
@@ -990,8 +992,10 @@ class CameraRepository(context: Context) {
                 var addedObjects = 0
                 for (h in added) {
                     try {
-                        val obj = s.getObjectInfo(h).toCameraObject()
+                        var obj = s.getObjectInfo(h).toCameraObject()
                         if (obj != null) {
+                            obj = applyStoredCaptureTime(obj)
+                            if (PhotoDates.day(obj.dateRaw) == null) obj = recordCaptureTime(obj)
                             fresh = listOf(obj) + fresh
                             addedObjects++
                         }
@@ -2014,32 +2018,40 @@ class CameraRepository(context: Context) {
                     }
                 }
             }
-            // 2) PC control mode, only when the body advertises 0x90C2.
-            if (exitError == null && Ptp.OP_NIKON_CHANGE_CAMERA_MODE in ops) {
-                val r = runCatching { s.tryOperation(Ptp.OP_NIKON_CHANGE_CAMERA_MODE, intArrayOf(1), 2500) }.getOrNull()
-                if (r?.code == Ptp.RC_OK) switchedMode = true
-                else log("实时取景：ChangeCameraMode(1) → ${r?.let { Ptp.responseName(it.code) } ?: "无响应"}")
-            }
-            // 3) StartLiveView (0x9201), retried while DeviceBusy.
-            if (exitError == null) {
+            // 3) StartLiveView (0x9201), retried while DeviceBusy. The body is intentionally NOT
+            //    switched into PC-control mode (0x90C2) up front: while that flag is on the D7100
+            //    ignores its own physical dials and buttons, so exposure could not be changed on
+            //    the camera any more. Only if the plain StartLiveView is refused do we fall back
+            //    to ChangeCameraMode(1) and try once more.
+            suspend fun startLiveViewOnce(): Int {
                 val deadline = SystemClock.elapsedRealtime() + 5000
                 var lastCode = -1
                 while (true) {
                     val r = runCatching { s.tryOperation(Ptp.OP_NIKON_START_LIVE_VIEW, IntArray(0), 5000) }.getOrNull()
-                    if (r == null) {
-                        lastCode = -1
-                        break
-                    }
+                    if (r == null) return -1
                     lastCode = r.code
-                    if (r.code == Ptp.RC_OK) {
-                        liveViewStarted = true
-                        break
-                    }
+                    if (r.code == Ptp.RC_OK) return Ptp.RC_OK
                     if (r.code == Ptp.RC_DEVICE_BUSY && SystemClock.elapsedRealtime() < deadline) {
                         delay(120)
                         continue
                     }
-                    break
+                    return lastCode
+                }
+            }
+            if (exitError == null) {
+                var lastCode = startLiveViewOnce()
+                if (lastCode == Ptp.RC_OK) {
+                    liveViewStarted = true
+                } else if (Ptp.OP_NIKON_CHANGE_CAMERA_MODE in ops) {
+                    log("实时取景直接启动失败（${if (lastCode == -1) "无响应" else "0x%04X ${Ptp.responseName(lastCode)}".format(lastCode)}），尝试 ChangeCameraMode(1) 后重试")
+                    val r = runCatching { s.tryOperation(Ptp.OP_NIKON_CHANGE_CAMERA_MODE, intArrayOf(1), 2500) }.getOrNull()
+                    if (r?.code == Ptp.RC_OK) {
+                        switchedMode = true
+                        lastCode = startLiveViewOnce()
+                        if (lastCode == Ptp.RC_OK) liveViewStarted = true
+                    } else {
+                        log("实时取景：ChangeCameraMode(1) → ${r?.let { Ptp.responseName(it.code) } ?: "无响应"}")
+                    }
                 }
                 if (!liveViewStarted) {
                     exitError = if (lastCode == -1) {
@@ -2077,6 +2089,7 @@ class CameraRepository(context: Context) {
             var notLiveCount = 0
             var ioFailures = 0
             var lastSettingPollAt = 0L
+            var movieProbeLogged = false
             // frame-rate diagnosis: time spent waiting for a frame, decoding it and polling the
             // body settings, logged once per ~4 s so a low fps can be attributed to the camera,
             // the decoder or our own polling (state snapshot also carries fps in live=...)
@@ -2105,12 +2118,19 @@ class CameraRepository(context: Context) {
                         syncSettingValues(polled)
                         for ((code, v) in polled) applySettingToLens(code, v)
                     }
-                    // body photo/movie dial: bit 13 of MovieRecProhibitCondition is set on the
-                    // photo dial, so the UI can follow the physical dial automatically
-                    val recCond = readPropNumber(s, Ptp.PROP_NIKON_MOVIE_PROHIBIT)
+                    // body photo/movie lever: bit 13 of MovieRecProhibitCondition is set in the
+                    // photo position, so the UI can follow the physical lever automatically
+                    val recCond = readMovieProhibit(s)
                     if (recCond != null) {
+                        movieProbeLogged = true
                         val onMovieDial = (recCond and (1L shl 13)) == 0L
-                        if (_cameraVideoMode.value != onMovieDial) _cameraVideoMode.value = onMovieDial
+                        if (_cameraVideoMode.value != onMovieDial) {
+                            _cameraVideoMode.value = onMovieDial
+                            log("机身照片/视频档变化：0xD0A4=0x%08X → %s".format(recCond, if (onMovieDial) "视频档" else "照片档"))
+                        }
+                    } else if (!movieProbeLogged) {
+                        movieProbeLogged = true
+                        log("无法读取 0xD0A4（MovieRecProhibitCondition），照片/视频档需手动切换")
                     }
                     perfPollMs += SystemClock.elapsedRealtime() - pollT0
                 }
@@ -2502,7 +2522,10 @@ class CameraRepository(context: Context) {
                 }
                 delay(400)
             }
-            val obj = found
+            val rawFound = found
+            val obj = rawFound?.let { o ->
+                if (PhotoDates.day(o.dateRaw) != null) o else recordCaptureTime(o)
+            }
             if (obj != null) {
                 _objects.value = listOf(obj) + _objects.value.filter { it.handle != obj.handle }
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
@@ -2522,6 +2545,47 @@ class CameraRepository(context: Context) {
     private suspend fun readPropNumber(s: PtpSession, code: Int): Long? {
         val d = runCatching { s.getDevicePropDesc(code) }.getOrNull() ?: return null
         return (d.currentValue as? Number)?.toLong()
+    }
+
+    /**
+     * MovieRecProhibitCondition (0xD0A4): bit 13 = the physical photo/movie lever sits in the
+     * photo position, so a clear bit means movie mode. Reads the value straight (one short
+     * round-trip, no descriptor parsing) and only falls back to GetDevicePropDesc if the body
+     * refuses the direct read.
+     */
+    private suspend fun readMovieProhibit(s: PtpSession): Long? {
+        val direct = runCatching { s.getDevicePropValue(Ptp.PROP_NIKON_MOVIE_PROHIBIT, Ptp.DT_UINT32) }.getOrNull()
+        (direct as? Number)?.let { return it.toLong() }
+        val desc = runCatching { s.getDevicePropDesc(Ptp.PROP_NIKON_MOVIE_PROHIBIT) }.getOrNull()
+        return (desc?.currentValue as? Number)?.toLong()
+    }
+
+    // ------------------------------------------------------------------ phone-clock capture times
+
+    private val captureTimesPrefs by lazy {
+        appContext.getSharedPreferences("capture_times", android.content.Context.MODE_PRIVATE)
+    }
+
+    private fun phoneStamp(at: Long = System.currentTimeMillis()): String =
+        java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss", java.util.Locale.US).format(java.util.Date(at))
+
+    /** Remembers the phone time for a shot (used whenever the body gives no usable date). */
+    private fun recordCaptureTime(obj: CameraObject, at: Long = System.currentTimeMillis()): CameraObject {
+        val base = obj.filename.substringBeforeLast('.').lowercase()
+        if (base.isNotBlank()) runCatching { captureTimesPrefs.edit().putLong(base, at).apply() }
+        val stamp = phoneStamp(at)
+        log("记录手机拍摄时间：${obj.filename} → ${PhotoDates.pretty(stamp)}")
+        return obj.copy(captureDate = stamp, modDate = stamp)
+    }
+
+    /** Stamps an object with the remembered phone time when the PTP dates are unusable. */
+    private fun applyStoredCaptureTime(obj: CameraObject): CameraObject {
+        if (PhotoDates.day(obj.dateRaw) != null) return obj
+        val base = obj.filename.substringBeforeLast('.').lowercase()
+        val at = runCatching { captureTimesPrefs.getLong(base, 0L) }.getOrDefault(0L)
+        if (at <= 0L) return obj
+        val stamp = phoneStamp(at)
+        return obj.copy(captureDate = stamp, modDate = stamp)
     }
 
     private fun writePropNumber(s: PtpSession, code: Int, value: Int, dataType: Int): Int {
@@ -2596,9 +2660,12 @@ class CameraRepository(context: Context) {
                     if (handle != null) {
                         val oi = runCatching { withContext(Dispatchers.IO) { s.getObjectInfo(handle) } }.getOrNull()
                         if (oi != null) {
-                            val obj = oi.toCameraObject()
-                            if (obj != null) {
+                            val raw = oi.toCameraObject()
+                            if (raw != null) {
                                 delay(250) // let the camera finish flushing the file
+                                // the body's PTP date is unusable for grouping on some firmware:
+                                // always remember the phone clock for shots taken from the app
+                                val obj = recordCaptureTime(raw)
                                 found = obj
                                 _objects.value = listOf(obj) + _objects.value.filter { it.handle != obj.handle }
                                 if (_catalog.value is CatalogState.Loaded) {
@@ -3258,9 +3325,11 @@ private fun PtpPropDesc.toSetting(def: SettingDef): CameraSetting {
     val opts = rawValues.map { v ->
         SettingOption(value = v, label = formatSettingValue(def.format, v), selected = sameNumber(v, cur))
     }
-    val editable = writable && cur != null && opts.size > 1
-    // shells without declared options but a writable range still allow step-wise adjustment
-    val stepEditable = writable && cur != null && range != null
+    // Nikon marks most exposure properties "get only" in the descriptor even though the body
+    // accepts writes (and refuses with an access/status error when it really doesn't), so the
+    // boxes must stay adjustable; the actual SetDevicePropValue result decides what is possible
+    val editable = cur != null && opts.size > 1
+    val stepEditable = cur != null && range != null
     return CameraSetting(
         code = def.code,
         label = def.label,
