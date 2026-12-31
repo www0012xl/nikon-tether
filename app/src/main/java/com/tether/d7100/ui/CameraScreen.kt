@@ -37,9 +37,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.Camera
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.Exposure
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.Iso
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -66,6 +73,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,6 +85,7 @@ import com.tether.d7100.R
 import com.tether.d7100.camera.CameraSetting
 import com.tether.d7100.camera.LensSpec
 import com.tether.d7100.camera.LensState
+import com.tether.d7100.ptp.Ptp
 import com.tether.d7100.ptp.PtpStorageInfo
 import com.tether.d7100.util.Fmt
 import kotlin.math.cos
@@ -412,30 +421,46 @@ fun CameraScreen(
                         fNumber = lens.fNumber,
                         text = lens.apertureText ?: "—"
                     )
-                    Spacer(Modifier.width(12.dp))
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ParamTile(
+                    Spacer(Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatCell(
                                 label = "焦距",
                                 value = lens.focalLengthMm?.let { "${lens.focalText} mm" } ?: "—",
                                 modifier = Modifier.weight(1f)
                             )
-                            ParamTile(
+                            Box(
+                                Modifier
+                                    .width(1.dp)
+                                    .height(34.dp)
+                                    .background(Hair)
+                            )
+                            StatCell(
                                 label = "快门",
                                 value = lens.shutterText ?: "—",
                                 modifier = Modifier.weight(1f)
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ParamTile(
+                        Box(
+                            Modifier
+                                .padding(horizontal = 4.dp)
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(Hair)
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatCell(
                                 label = "ISO",
                                 value = lens.iso?.toString() ?: "—",
                                 modifier = Modifier.weight(1f)
                             )
-                            ParamTile(
+                            Box(
+                                Modifier
+                                    .width(1.dp)
+                                    .height(34.dp)
+                                    .background(Hair)
+                            )
+                            StatCell(
                                 label = "曝光补偿",
                                 value = lens.biasText ?: "—",
                                 modifier = Modifier.weight(1f)
@@ -452,7 +477,7 @@ fun CameraScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 17.dp, bottom = 18.dp)
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 17.dp, bottom = 17.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -475,18 +500,18 @@ fun CameraScreen(
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(13.dp))
 
                 val flashOn = lens.flashActive
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .size(58.dp)
-                            .clip(RoundedCornerShape(18.dp))
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
                             .background(
                                 if (flashOn) {
                                     Brush.linearGradient(
-                                        listOf(Color(0xFFFFB84D), Color(0xFFFF8A00))
+                                        listOf(Color(0xFFFFB340), Color(0xFFFF9500))
                                     )
                                 } else {
                                     Brush.linearGradient(listOf(Field, Field))
@@ -498,26 +523,27 @@ fun CameraScreen(
                             imageVector = if (flashOn) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
                             contentDescription = null,
                             tint = if (flashOn) Color.White else Sub.copy(alpha = 0.62f),
-                            modifier = Modifier.size(30.dp)
+                            modifier = Modifier.size(24.dp)
                         )
                     }
-                    Spacer(Modifier.width(16.dp))
+                    Spacer(Modifier.width(13.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "闪光模式",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Sub
-                        )
-                        Spacer(Modifier.height(1.dp))
-                        AnimatedValueText(
-                            text = lens.flashModeText ?: "—",
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Ink,
-                            letterSpacing = (-0.4).sp
-                        )
-                        Spacer(Modifier.height(2.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "闪光模式",
+                                fontSize = 15.sp,
+                                color = Ink,
+                                modifier = Modifier.weight(1f)
+                            )
+                            AnimatedValueText(
+                                text = lens.flashModeText ?: "—",
+                                fontSize = 15.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (lens.hasFlashData) Ink else Sub,
+                                letterSpacing = (-0.2).sp
+                            )
+                        }
+                        Spacer(Modifier.height(3.dp))
                         Text(
                             text = lens.flashModeDesc
                                 ?: if (lens.hasFlashData) "相机报告了未知的闪光模式" else "相机未提供闪光灯状态",
@@ -531,12 +557,12 @@ fun CameraScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            // ============================================================ body settings card (view only)
+            // ============================================================ body settings card (view only, iOS grouped list)
             TetherCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 17.dp, bottom = 18.dp)
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 17.dp, bottom = 10.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -549,47 +575,40 @@ fun CameraScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = "仅查看",
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        color = Sub.copy(alpha = 0.85f),
-                        modifier = Modifier
-                            .background(Field, RoundedCornerShape(50))
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                        color = Sub.copy(alpha = 0.8f)
                     )
                     Spacer(Modifier.weight(1f))
                     Pressable(onClick = onRefreshSettings, scaleDown = 0.9f) {
                         Text(
                             text = "刷新",
-                            fontSize = 12.5.sp,
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = Blue,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                         )
                     }
                 }
-                Spacer(Modifier.height(12.dp))
                 if (settings.isEmpty()) {
                     Text(
                         text = "等待读取相机设置…",
                         fontSize = 12.5.sp,
-                        color = Sub
+                        color = Sub,
+                        modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
                     )
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        settings.chunked(2).forEach { pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                pair.forEach { st ->
-                                    ParamTile(
-                                        label = st.label,
-                                        value = st.valueText,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                if (pair.size == 1) Spacer(Modifier.weight(1f))
-                            }
+                    Spacer(Modifier.height(6.dp))
+                    settings.forEachIndexed { idx, st ->
+                        SettingInfoRow(st)
+                        if (idx < settings.lastIndex) {
+                            Box(
+                                Modifier
+                                    .padding(start = 40.dp)
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(Hair)
+                            )
                         }
                     }
                 }
@@ -750,31 +769,85 @@ private fun batteryOnDark(battery: Int?): Color = when {
     else -> BrightGreen
 }
 
-/** Compact read-only value tile: small caption above a bold number, in a soft field pill. */
+/** iOS-style metric cell: small grey caption above a bold value, separated by hairlines. */
 @Composable
-private fun ParamTile(label: String, value: String, modifier: Modifier = Modifier) {
+private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
     Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Field)
-            .padding(horizontal = 11.dp, vertical = 9.dp)
+        modifier = modifier.padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
             color = Sub,
             maxLines = 1
         )
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(3.dp))
         AnimatedValueText(
             text = value,
-            fontSize = 15.5.sp,
+            fontSize = 17.sp,
             fontWeight = FontWeight.SemiBold,
             color = Ink,
-            letterSpacing = (-0.2).sp
+            letterSpacing = (-0.3).sp
         )
     }
+}
+
+/** One row of the read-only body settings list: colored rounded-square glyph, label, value. */
+@Composable
+private fun SettingInfoRow(st: CameraSetting) {
+    val (icon, tint) = settingGlyph(st.code)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(tint),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = st.label,
+            fontSize = 15.sp,
+            color = Ink,
+            maxLines = 1,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = st.valueText,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            color = Sub,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            modifier = Modifier.widthIn(max = 180.dp)
+        )
+    }
+}
+
+private fun settingGlyph(code: Int): Pair<ImageVector, Color> = when (code) {
+    Ptp.PROP_FNUMBER -> Icons.Rounded.Camera to Color(0xFFFF9500)
+    Ptp.PROP_EXPOSURE_TIME -> Icons.Rounded.Timer to Color(0xFF5856D6)
+    Ptp.PROP_EXPOSURE_INDEX -> Icons.Rounded.Iso to Color(0xFF007AFF)
+    Ptp.PROP_EXPOSURE_BIAS -> Icons.Rounded.Exposure to Color(0xFFAF52DE)
+    Ptp.PROP_EXPOSURE_PROGRAM -> Icons.Rounded.Tune to Color(0xFF30B0C7)
+    Ptp.PROP_METERING_MODE -> Icons.Rounded.Brightness6 to Color(0xFF34C759)
+    Ptp.PROP_FOCUS_MODE -> Icons.Rounded.CenterFocusStrong to Color(0xFFFF3B30)
+    else -> Icons.Rounded.Tune to Color(0xFF8E8E93)
 }
 
 /**

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.keyframes
@@ -139,6 +140,7 @@ fun LiveViewScreen(
 ) {
     val live by repo.liveView.collectAsStateWithLifecycle()
     val settings by repo.cameraSettings.collectAsStateWithLifecycle()
+    val recording by repo.recording.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
@@ -148,6 +150,20 @@ fun LiveViewScreen(
     var shotMsg by remember { mutableStateOf<String?>(null) }
     var shotOk by remember { mutableStateOf(true) }
     var shooting by remember { mutableStateOf(false) }
+    // iOS-style capture mode: photo shutter or red movie record button
+    var videoMode by remember { mutableStateOf(false) }
+    var recElapsed by remember { mutableStateOf(0L) }
+    LaunchedEffect(recording.active, recording.startedAt) {
+        if (!recording.active) {
+            recElapsed = 0L
+            return@LaunchedEffect
+        }
+        videoMode = true
+        while (isActive) {
+            recElapsed = (SystemClock.elapsedRealtime() - recording.startedAt).coerceAtLeast(0L)
+            delay(250)
+        }
+    }
     // keep the last frame on screen while the stream is briefly stopped for a still capture
     var lastFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(live.frame) {
@@ -295,10 +311,13 @@ fun LiveViewScreen(
 
     val shownFrame = live.frame ?: lastFrame
     val streaming = live.phase == LiveViewPhase.STREAMING && live.frame != null
-    val pill: String? = if (shooting && shotMsg == null) null else (shotMsg ?: paramMsg ?: live.focusMessage)
+    val recResult = recording.resultText
+    val pill: String? = if (shooting && shotMsg == null) null
+    else (shotMsg ?: recResult ?: paramMsg ?: live.focusMessage)
     val pillColor = when {
         shotMsg != null && !shotOk -> LiveAmber
         shotMsg != null -> LiveGreen
+        recResult != null -> if (recording.resultOk) LiveGreen else LiveAmber
         paramMsg != null -> LiveAmber
         live.focusMessage != null &&
             (live.focusMessage!!.contains("完成") || live.focusMessage!!.contains("合焦")) -> LiveGreen
@@ -412,6 +431,10 @@ fun LiveViewScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (recording.active) {
+                    RecBadge(recElapsed)
+                    Spacer(Modifier.width(8.dp))
+                }
                 LiveFpsBadge(live, streaming, shooting)
                 Spacer(Modifier.width(8.dp))
                 LiveIconButton(
@@ -428,23 +451,43 @@ fun LiveViewScreen(
                     .align(Alignment.CenterEnd)
                     .padding(end = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                CaptureModeSwitch(
+                    videoMode = videoMode,
+                    enabled = !recording.active && !recording.busy && !shooting,
+                    onChange = { videoMode = it }
+                )
                 LiveAfButton(
                     focusing = live.focusing,
                     size = 48.dp,
                     iconSize = 22.dp,
                     labelSize = 10.sp,
-                    enabled = !shooting,
+                    enabled = !shooting && !recording.active && !recording.busy,
                     onClick = { repo.liveViewFocus() }
                 )
-                LiveShutterButton(
-                    shooting = shooting,
-                    outer = 64.dp,
-                    inner = 48.dp,
-                    labelSize = 10.sp,
-                    onClick = { takeShot() }
-                )
+                if (videoMode) {
+                    LiveRecordButton(
+                        active = recording.active,
+                        busy = recording.busy,
+                        outer = 64.dp,
+                        inner = 48.dp,
+                        stopSize = 24.dp,
+                        labelSize = 10.sp,
+                        onClick = {
+                            if (recording.active) repo.stopLiveRecording()
+                            else repo.startLiveRecording()
+                        }
+                    )
+                } else {
+                    LiveShutterButton(
+                        shooting = shooting,
+                        outer = 64.dp,
+                        inner = 48.dp,
+                        labelSize = 10.sp,
+                        onClick = { takeShot() }
+                    )
+                }
             }
             // bottom: message pill + every adjustable parameter in one scrollable row
             Column(
@@ -589,6 +632,15 @@ fun LiveViewScreen(
 
                         else -> LiveStartingContent()
                     }
+                    if (recording.active) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(top = 2.dp)
+                        ) {
+                            RecBadge(recElapsed)
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -667,11 +719,25 @@ fun LiveViewScreen(
                     LivePillSlot(pill, pillColor, 38.dp)
                 }
 
-                // ---- controls: AF · shutter · exit
+                // ---- mode switch (照片 / 视频), iOS camera style
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CaptureModeSwitch(
+                        videoMode = videoMode,
+                        enabled = !recording.active && !recording.busy && !shooting,
+                        onChange = { videoMode = it }
+                    )
+                }
+
+                // ---- controls: AF · shutter/record · exit
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 36.dp, end = 36.dp, top = 2.dp, bottom = 16.dp),
+                        .padding(start = 32.dp, end = 32.dp, top = 6.dp, bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -680,16 +746,31 @@ fun LiveViewScreen(
                         size = 58.dp,
                         iconSize = 26.dp,
                         labelSize = 11.5.sp,
-                        enabled = !shooting,
+                        enabled = !shooting && !recording.active && !recording.busy,
                         onClick = { repo.liveViewFocus() }
                     )
-                    LiveShutterButton(
-                        shooting = shooting,
-                        outer = 76.dp,
-                        inner = 58.dp,
-                        labelSize = 11.5.sp,
-                        onClick = { takeShot() }
-                    )
+                    if (videoMode) {
+                        LiveRecordButton(
+                            active = recording.active,
+                            busy = recording.busy,
+                            outer = 76.dp,
+                            inner = 56.dp,
+                            stopSize = 26.dp,
+                            labelSize = 11.5.sp,
+                            onClick = {
+                                if (recording.active) repo.stopLiveRecording()
+                                else repo.startLiveRecording()
+                            }
+                        )
+                    } else {
+                        LiveShutterButton(
+                            shooting = shooting,
+                            outer = 76.dp,
+                            inner = 58.dp,
+                            labelSize = 11.5.sp,
+                            onClick = { takeShot() }
+                        )
+                    }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         LiveIconButton(
                             icon = Icons.Rounded.Close,
@@ -846,6 +927,138 @@ private fun LiveShutterButton(
         Spacer(Modifier.height(6.dp))
         Text(
             text = "快门",
+            color = Color.White.copy(alpha = 0.72f),
+            fontSize = labelSize,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+private fun formatRecordElapsed(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    return "%02d:%02d".format(total / 60, total % 60)
+}
+
+/** Red pulsing dot + REC + elapsed time shown while the camera is recording a movie. */
+@Composable
+private fun RecBadge(elapsedMs: Long) {
+    Row(
+        modifier = Modifier
+            .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        StatusDot(Color(0xFFFF453A), pulsing = true, size = 7.dp)
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = "REC ${formatRecordElapsed(elapsedMs)}",
+            style = TextStyle(
+                color = Color.White,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum"
+            ),
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+/** iOS-like pill switch between photo and movie modes. */
+@Composable
+private fun CaptureModeSwitch(
+    videoMode: Boolean,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color.White.copy(alpha = 0.10f))
+            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        listOf(false to "照片", true to "视频").forEach { (isVideo, label) ->
+            val selected = videoMode == isVideo
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(if (selected) Color.White else Color.Transparent)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        enabled = enabled && !selected
+                    ) { onChange(isVideo) }
+                    .padding(horizontal = 16.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = label,
+                    color = if (selected) Color(0xFF111113) else Color.White.copy(alpha = 0.72f),
+                    fontSize = 12.5.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Big red record button for the movie mode: a red dot starts recording, a red rounded square stops
+ * it; while a start/stop command is being processed a spinner replaces the glyph.
+ */
+@Composable
+private fun LiveRecordButton(
+    active: Boolean,
+    busy: Boolean,
+    outer: Dp,
+    inner: Dp,
+    stopSize: Dp,
+    labelSize: TextUnit,
+    onClick: () -> Unit
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Pressable(onClick = { if (!busy) onClick() }, scaleDown = 0.9f) {
+            Box(
+                modifier = Modifier
+                    .size(outer)
+                    .clip(CircleShape)
+                    .border(3.dp, Color.White.copy(alpha = if (busy) 0.45f else 0.94f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.4.dp,
+                        modifier = Modifier.size(outer * 0.36f)
+                    )
+                } else if (active) {
+                    Box(
+                        modifier = Modifier
+                            .size(stopSize)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFFFF3B30))
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(inner)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFF3B30))
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = when {
+                busy && active -> "处理中…"
+                busy -> "启动中…"
+                active -> "停止"
+                else -> "录像"
+            },
             color = Color.White.copy(alpha = 0.72f),
             fontSize = labelSize,
             fontWeight = FontWeight.Medium

@@ -38,6 +38,9 @@ object Ptp {
     const val OP_NIKON_END_LIVE_VIEW = 0x9202
     const val OP_NIKON_GET_LIVE_VIEW_IMG = 0x9203
     const val OP_NIKON_CAPTURE_REC_IN_MEDIA = 0x9207
+    const val OP_NIKON_START_MOVIE_REC = 0x920A
+    const val OP_NIKON_END_MOVIE_REC = 0x920B
+    const val OP_NIKON_CHANGE_APP_MODE = 0x9435
 
     // Nikon event queue codes
     const val EVENT_OBJECT_ADDED = 0x4002
@@ -90,6 +93,12 @@ object Ptp {
 
     /** Nikon LiveViewProhibitCondition (u32 bitfield): 0 = live view allowed. */
     const val PROP_NIKON_LIVE_VIEW_PROHIBIT = 0xD1A4
+
+    /** Nikon MovieRecProhibitionCondition (bitfield): 0 = movie recording allowed. */
+    const val PROP_NIKON_MOVIE_PROHIBIT = 0xD0A4
+
+    /** Nikon ApplicationMode (uint8): must be 1 before StartMovieRecInCard on many bodies. */
+    const val PROP_NIKON_APPLICATION_MODE = 0xD1F0
 
     // PTP data types
     const val DT_INT8 = 0x0001

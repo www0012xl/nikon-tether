@@ -20,3 +20,15 @@ data class LiveViewState(
     val error: String? = null,
     val detail: String? = null
 )
+
+/**
+ * State of in-camera movie recording started from the live view screen (Nikon 0x920A / 0x920B).
+ * [startedAt] is elapsedRealtime so the UI can tick the REC timer locally.
+ */
+data class RecordingState(
+    val active: Boolean = false,
+    val busy: Boolean = false,
+    val startedAt: Long = 0L,
+    val resultText: String? = null,
+    val resultOk: Boolean = true
+)

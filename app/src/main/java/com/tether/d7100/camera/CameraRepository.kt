@@ -50,6 +50,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -268,6 +269,7 @@ class CameraRepository(context: Context) {
         manualDisconnect = true
         demoMode = false
         stopLiveView()
+        _recording.value = RecordingState()
         appScope.launch {
             cleanupPtp()
             _connection.value = ConnectionState.Disconnected
@@ -289,6 +291,7 @@ class CameraRepository(context: Context) {
     private fun handleLost(reason: String) {
         log(reason)
         stopLiveView()
+        _recording.value = RecordingState()
         cleanupPtp()
         _connection.value = ConnectionState.Disconnected
         _lens.value = LensState()
@@ -1627,6 +1630,9 @@ class CameraRepository(context: Context) {
         ) return
         liveViewActive = false
         cur?.cancel()
+        if (!_recording.value.active && !_recording.value.busy) {
+            if (_recording.value != RecordingState()) _recording.value = RecordingState()
+        }
         liveViewActive = true
         liveViewToken++
         val token = liveViewToken
@@ -1648,6 +1654,7 @@ class CameraRepository(context: Context) {
     fun stopLiveView() {
         liveViewActive = false
         liveViewJob?.cancel()
+        if (demoMode && _recording.value.active) _recording.value = RecordingState()
     }
 
     /** Stops streaming and waits for the cleanup (EndLiveView / ChangeCameraMode(0)) to finish. */
@@ -1936,6 +1943,20 @@ class CameraRepository(context: Context) {
         } catch (e: Exception) {
             exitError = "实时取景中断" to (e.message ?: "未知错误")
         } finally {
+            // leaving live view while recording: stop the clip first so the file is finalised
+            if (_recording.value.active || _recording.value.busy) {
+                log("退出取景，自动停止录像…")
+                val r = runCatching { s.tryOperation(Ptp.OP_NIKON_END_MOVIE_REC, IntArray(0), 6000) }.getOrNull()
+                log("自动停止录像：${r?.let { Ptp.responseName(it.code) } ?: "无响应"}")
+                restoreAppMode(s)
+                if (_recording.value.active) {
+                    _recording.value = RecordingState()
+                }
+                appScope.launch {
+                    delay(1100)
+                    requestCatalogRefresh(quiet = true)
+                }
+            }
             if (liveViewStarted) {
                 val r = runCatching { s.tryOperation(Ptp.OP_NIKON_END_LIVE_VIEW, IntArray(0), 2000) }.getOrNull()
                 log("实时取景已结束：EndLiveView → ${r?.let { Ptp.responseName(it.code) } ?: "无响应"}")
@@ -2026,6 +2047,218 @@ class CameraRepository(context: Context) {
             )
             delay(85)
         }
+    }
+
+    // ------------------------------------------------------------------ movie recording (Nikon 0x920A / 0x920B)
+
+    private val _recording = MutableStateFlow(RecordingState())
+    val recording: StateFlow<RecordingState> = _recording
+
+    private var recordBaseline: Set<Int> = emptySet()
+    private var recordPrevAppMode: Int? = null
+
+    /**
+     * Starts in-camera movie recording (StartMovieRecInCard 0x920A). On Nikon DSLRs like the D7100
+     * the physical live-view lever has to be on the movie (video) position first; the body then
+     * reports that in MovieRecProhibitionCondition (0xD0A4 bit 13) or rejects the command with
+     * 0xA004. ApplicationMode (0xD1F0) is switched to 1 first (older bodies require this; newer
+     * bodies may expose ChangeApplicationMode 0x9435 instead). Demo builds simulate the state.
+     */
+    fun startLiveRecording() {
+        val cur = _recording.value
+        if (cur.busy || cur.active) return
+        _recording.value = RecordingState(busy = true)
+        appScope.launch {
+            val res = withContext(NonCancellable) { startRecordingInternal() }
+            res.fold(
+                onSuccess = {
+                    _recording.value = RecordingState(
+                        active = true,
+                        startedAt = SystemClock.elapsedRealtime()
+                    )
+                },
+                onFailure = { e ->
+                    log("开始录像失败：${e.message}")
+                    _recording.value = RecordingState(
+                        resultText = e.message ?: "无法开始录像",
+                        resultOk = false
+                    )
+                    delay(3600)
+                    if (!_recording.value.active && !_recording.value.busy &&
+                        _recording.value.resultText != null && !_recording.value.resultOk
+                    ) {
+                        _recording.value = RecordingState()
+                    }
+                }
+            )
+        }
+    }
+
+    /** Stops recording (EndMovieRec 0x920B), waits for the clip to appear on the card and reports it. */
+    fun stopLiveRecording() {
+        val cur = _recording.value
+        if (!cur.active || cur.busy) return
+        _recording.value = cur.copy(busy = true)
+        appScope.launch {
+            val res = withContext(NonCancellable) { stopRecordingInternal(cur.startedAt) }
+            res.fold(
+                onSuccess = { text ->
+                    _recording.value = RecordingState(resultText = text, resultOk = true)
+                },
+                onFailure = { e ->
+                    log("结束录像失败：${e.message}")
+                    _recording.value = RecordingState(
+                        resultText = e.message ?: "停止录像失败",
+                        resultOk = false
+                    )
+                }
+            )
+            delay(4600)
+            if (!_recording.value.busy && !_recording.value.active) {
+                _recording.value = RecordingState()
+            }
+        }
+    }
+
+    private suspend fun startRecordingInternal(): Result<Unit> {
+        if (demoMode) {
+            delay(320)
+            return Result.success(Unit)
+        }
+        if (_liveView.value.phase != LiveViewPhase.STREAMING) {
+            return Result.failure(IOException("实时取景还没准备好，请等画面出现后再录像"))
+        }
+        val s = session ?: return Result.failure(IOException("相机未连接"))
+        try {
+            // 1) MovieRecProhibitionCondition: tells exactly what blocks recording on this body
+            val cond = readPropNumber(s, Ptp.PROP_NIKON_MOVIE_PROHIBIT)
+            if (cond != null && cond != 0L) {
+                log("录像禁止条件：0x%08X".format(cond))
+                return Result.failure(IOException(movieProhibitText(cond)))
+            }
+            // 2) ApplicationMode (0xD1F0) must be 1 before StartMovieRecInCard
+            val app = readPropNumber(s, Ptp.PROP_NIKON_APPLICATION_MODE)
+            if (app != null && app.toInt() != 1) {
+                val code = writePropNumber(s, Ptp.PROP_NIKON_APPLICATION_MODE, 1, Ptp.DT_UINT8)
+                if (code == Ptp.RC_OK) {
+                    recordPrevAppMode = app.toInt()
+                    log("录像：已进入应用控制模式（0xD1F0=1）")
+                } else {
+                    log("录像：设置 ApplicationMode 失败（${Ptp.responseName(code)}）")
+                    val ops = _deviceInfo.value?.operations ?: emptySet()
+                    if (Ptp.OP_NIKON_CHANGE_APP_MODE in ops) {
+                        val r2 = runCatching {
+                            s.tryOperation(Ptp.OP_NIKON_CHANGE_APP_MODE, intArrayOf(1), 2500)
+                        }.getOrNull()
+                        if (r2?.code == Ptp.RC_OK) recordPrevAppMode = 0
+                    }
+                }
+            }
+            // 3) remember which clips already exist so the new one can be found after stopping
+            recordBaseline = runCatching { s.getObjectHandles(storageId).toSet() }.getOrDefault(emptySet())
+            // 4) StartMovieRecInCard (some bodies want one zero parameter)
+            var r = s.tryOperation(Ptp.OP_NIKON_START_MOVIE_REC, IntArray(0), 6000)
+            if (r.code == Ptp.RC_PARAMETER_NOT_SUPPORTED) {
+                r = s.tryOperation(Ptp.OP_NIKON_START_MOVIE_REC, intArrayOf(0), 6000)
+            }
+            if (r.code != Ptp.RC_OK) {
+                restoreAppMode(s)
+                log("开始录像失败：0x%04X %s".format(r.code, Ptp.responseName(r.code)))
+                return Result.failure(IOException(recordErrorText(r.code, starting = true)))
+            }
+            log("开始录像：StartMovieRecInCard 成功")
+            return Result.success(Unit)
+        } catch (e: Exception) {
+            log("开始录像异常：${e.message}")
+            restoreAppMode(s)
+            return Result.failure(IOException("无法开始录像：${e.message ?: "请重试"}"))
+        }
+    }
+
+    private suspend fun stopRecordingInternal(startedAt: Long): Result<String> {
+        if (demoMode) {
+            delay(300)
+            val sec = ((SystemClock.elapsedRealtime() - startedAt) / 1000).coerceAtLeast(1)
+            // fabricate a new movie on the virtual card so it shows up in the gallery (the 3 s
+            // sample clip is encoded lazily when the viewer opens it)
+            val handle = ++demoHandleSeq
+            val name = "DSC_$handle.MOV"
+            val obj = CameraObject(
+                handle = handle,
+                filename = name,
+                formatCode = 0,
+                size = 48_000_000L,
+                width = 1920,
+                height = 1080,
+                captureDate = "20261231T103000",
+                kind = ObjectKind.VIDEO
+            )
+            _objects.value = listOf(obj) + _objects.value
+            if (_catalog.value is CatalogState.Loaded) {
+                _catalog.value = CatalogState.Loaded(_objects.value.size)
+            }
+            log("演示：录像已保存 ${name}（${sec} 秒）")
+            return Result.success("录像已保存：$name（${sec} 秒，演示）")
+        }
+        val s = session ?: return Result.failure(IOException("相机未连接"))
+        try {
+            val r = s.tryOperation(Ptp.OP_NIKON_END_MOVIE_REC, IntArray(0), 9000)
+            restoreAppMode(s)
+            if (r.code != Ptp.RC_OK) {
+                log("结束录像失败：0x%04X %s".format(r.code, Ptp.responseName(r.code)))
+                return Result.failure(IOException(recordErrorText(r.code, starting = false)))
+            }
+            log("结束录像：EndMovieRec 成功，等待文件写入存储卡…")
+            val durSec = ((SystemClock.elapsedRealtime() - startedAt) / 1000).coerceAtLeast(0)
+            val durText = "%02d:%02d".format(durSec / 60, durSec % 60)
+            val deadline = SystemClock.elapsedRealtime() + 9000
+            var found: CameraObject? = null
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val handles = runCatching { s.getObjectHandles(storageId) }.getOrNull()
+                if (handles != null) {
+                    val fresh = handles.filter { it !in recordBaseline }.sortedDescending()
+                    for (h in fresh) {
+                        val obj = runCatching { s.getObjectInfo(h) }.getOrNull()?.toCameraObject()
+                        if (obj != null && obj.kind == ObjectKind.VIDEO) {
+                            found = obj
+                            break
+                        }
+                    }
+                    if (found != null) break
+                }
+                delay(400)
+            }
+            val obj = found
+            if (obj != null) {
+                _objects.value = listOf(obj) + _objects.value.filter { it.handle != obj.handle }
+                runCatching { _storage.value = s.getStorageInfo(storageId) }
+                log("录像已保存：${obj.filename}（${Fmt.bytes(obj.size)}，时长约 $durText）")
+                requestCatalogRefresh(quiet = true)
+                return Result.success("录像已保存：${obj.filename}（$durText）")
+            }
+            log("录像已停止（未立即找到新文件，稍后自动刷新图库）")
+            requestCatalogRefresh(quiet = true)
+            return Result.success("录像已停止（$durText），文件写入后会在图库出现")
+        } catch (e: Exception) {
+            log("结束录像异常：${e.message}")
+            return Result.failure(IOException("停止录像失败：${e.message ?: "请重试"}"))
+        }
+    }
+
+    private suspend fun readPropNumber(s: PtpSession, code: Int): Long? {
+        val d = runCatching { s.getDevicePropDesc(code) }.getOrNull() ?: return null
+        return (d.currentValue as? Number)?.toLong()
+    }
+
+    private fun writePropNumber(s: PtpSession, code: Int, value: Int, dataType: Int): Int {
+        val r = runCatching { s.setDevicePropValue(code, dataType, value) }.getOrNull()
+        return r?.code ?: -1
+    }
+
+    private fun restoreAppMode(s: PtpSession) {
+        val prev = recordPrevAppMode ?: return
+        recordPrevAppMode = null
+        runCatching { s.setDevicePropValue(Ptp.PROP_NIKON_APPLICATION_MODE, Ptp.DT_UINT8, prev) }
     }
 
     // ------------------------------------------------------------------ remote shutter
@@ -2173,6 +2406,7 @@ class CameraRepository(context: Context) {
         appScope.launch {
             stopLiveView()
             cleanupPtp()
+            _recording.value = RecordingState()
             demoMode = true
             manualDisconnect = false
             val objs = prepDemoMedia()
@@ -2507,6 +2741,37 @@ private fun friendlyTransferError(e: Throwable?): String {
         "传输未正常结束" in m -> "相机中断了传输，可点重试"
         "读取文件失败" in m -> "相机拒绝读取这个文件，可点重试"
         else -> m.ifBlank { "传输失败，请重试" }
+    }
+}
+
+private fun movieProhibitText(bits: Long): String {
+    val reasons = ArrayList<String>()
+    if (bits and (1L shl 0) != 0L) reasons.add("未插入存储卡")
+    if (bits and (1L shl 1) != 0L) reasons.add("存储卡错误")
+    if (bits and (1L shl 2) != 0L) reasons.add("存储卡未格式化")
+    if (bits and (1L shl 3) != 0L) reasons.add("存储卡已满")
+    if (bits and (1L shl 10) != 0L) reasons.add("已经在录像")
+    if (bits and (1L shl 11) != 0L) reasons.add("存储卡写保护")
+    if (bits and (1L shl 12) != 0L) reasons.add("请退出取景放大")
+    if (bits and (1L shl 13) != 0L) reasons.add("请把机身取景拨杆拨到视频档")
+    if (bits and (1L shl 14) != 0L) reasons.add("机身未进入应用控制模式")
+    return if (reasons.isEmpty()) "当前状态不允许录像（0x%08X）".format(bits)
+    else "无法录像：" + reasons.joinToString("、")
+}
+
+private fun recordErrorText(code: Int, starting: Boolean): String {
+    val act = if (starting) "开始录像" else "停止录像"
+    return when (code) {
+        Ptp.RC_ACCESS_DENIED -> "$act 被机身拒绝：请把机身取景拨杆拨到视频档并确认拨盘在摄像模式"
+        Ptp.RC_NIKON_INVALID_STATUS ->
+            if (starting) "当前机身状态不能录像：请把取景拨杆拨到视频（摄像机）位置，并退出放大取景"
+            else "当前机身状态不能停止录像，请稍后再试"
+        Ptp.RC_NIKON_HARDWARE_ERROR -> "相机报告硬件错误，无法$act"
+        Ptp.RC_DEVICE_BUSY -> "相机忙，请稍后再试"
+        Ptp.RC_OPERATION_NOT_SUPPORTED, Ptp.RC_PARAMETER_NOT_SUPPORTED ->
+            "该机身不支持通过 USB 控制录像"
+        -1 -> "相机没有回应录像请求"
+        else -> "$act 失败：${Ptp.responseName(code)}"
     }
 }
 
