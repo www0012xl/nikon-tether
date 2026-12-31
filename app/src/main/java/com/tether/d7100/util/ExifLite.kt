@@ -56,7 +56,9 @@ object ExifLite {
         val fNumber: Double? = null,
         val exposureTimeSec: Double? = null,
         val iso: Int? = null,
-        val exposureBiasEv: Double? = null
+        val exposureBiasEv: Double? = null,
+        /** EXIF DateTimeOriginal / DateTimeDigitized / DateTime, wall-clock string of the camera. */
+        val dateTaken: String? = null
     )
 
     /**
@@ -220,8 +222,9 @@ object ExifLite {
         if (u16(2) != 42) return null
         val ifd0Off = u32(4)?.toInt() ?: return null
         val ifd0 = readIfd(ifd0Off) ?: return null
-        val exifOff = ifd0[0x8769]?.let { u32(it.slot)?.toInt() } ?: return null
-        val exif = readIfd(exifOff) ?: return null
+        // the Exif sub-IFD is optional: a camera file can still carry a usable DateTime in IFD0
+        val exifOff = ifd0[0x8769]?.let { u32(it.slot)?.toInt() }
+        val exif = exifOff?.let { readIfd(it) } ?: emptyMap()
 
         val photo = Photo(
             flash = exif[0x9209]?.let { e -> if (e.type == 3) u16(e.slot)?.let { decodeFlash(it) } else null },
@@ -230,7 +233,10 @@ object ExifLite {
             fNumber = exif[0x829D]?.let { rational(it) },
             exposureTimeSec = exif[0x829A]?.let { rational(it) },
             iso = exif[0x8827]?.let { unsigned(it)?.toInt() },
-            exposureBiasEv = exif[0x9204]?.let { rational(it) }
+            exposureBiasEv = exif[0x9204]?.let { rational(it) },
+            dateTaken = exif[0x9003]?.let { ascii(it) }
+                ?: exif[0x9004]?.let { ascii(it) }
+                ?: ifd0[0x0132]?.let { ascii(it) }
         )
         return if (photo == Photo()) null else photo
     }
@@ -297,6 +303,7 @@ object ExifLite {
         p.iso?.let { short(0x8827, it) }
         p.exposureBiasEv?.let { ratio(0x9204, (it * 1000).roundToInt(), 1000, signed = true) }
         p.flash?.let { short(0x9209, encodeFlash(it)) }
+        p.dateTaken?.let { ascii(0x9003, it) }
         p.focalLengthMm?.let { ratio(0x920A, (it * 10).roundToInt(), 10) }
         p.lensModel?.let { ascii(0xA434, it) }
         items.sortBy { it.tag } // TIFF requires ascending tag order inside an IFD

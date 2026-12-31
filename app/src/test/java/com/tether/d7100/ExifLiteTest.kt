@@ -175,4 +175,17 @@ class ExifLiteTest {
         bad2[38] = 0x7F
         assertNull(ExifLite.parse(bad2))
     }
+
+    @Test
+    fun dateTakenIsParsedFromExif() {
+        val jpeg = ExifLite.inject(
+            shell(app0()),
+            ExifLite.Photo(iso = 200, dateTaken = "2026:12:31 22:50:01")
+        )
+        val p = ExifLite.parse(jpeg)
+        assertNotNull(p)
+        assertEquals("2026:12:31 22:50:01", p!!.dateTaken)
+        assertEquals(200, p.iso)
+    }
+
 }

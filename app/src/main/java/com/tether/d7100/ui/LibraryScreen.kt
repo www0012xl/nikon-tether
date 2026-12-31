@@ -1,5 +1,6 @@
 package com.tether.d7100.ui
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.widget.Toast
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
@@ -144,6 +145,8 @@ fun LibraryScreen(
     val scope = rememberCoroutineScope()
     var confirmDelete by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    // files still on the card that have not been paged in (the first pass only reads the newest 50)
+    val catalogMore by repo.catalogMore.collectAsStateWithLifecycle()
 
     // quiet incremental catalog check while the library is visible: only GetObjectHandles is
     // sent every few seconds; metadata is fetched solely for files that are actually new.
@@ -219,7 +222,11 @@ fun LibraryScreen(
 
                         objects.isNotEmpty() -> {
                             Text(
-                                text = "共 ${groups.size} 项 · JPG ${counts[LibFilter.JPG] ?: 0} · RAW ${counts[LibFilter.RAW] ?: 0}",
+                                text = if (catalogMore > 0) {
+                                    "已加载 ${groups.size} 项 · 卡里还有 $catalogMore 个文件未加载"
+                                } else {
+                                    "共 ${groups.size} 项 · JPG ${counts[LibFilter.JPG] ?: 0} · RAW ${counts[LibFilter.RAW] ?: 0}"
+                                },
                                 fontSize = 12.sp,
                                 color = Sub,
                                 modifier = Modifier.padding(top = 1.dp)
@@ -359,6 +366,8 @@ fun LibraryScreen(
                                 mode = groupMode,
                                 selectedKeys = selectedKeys,
                                 hiEnabled = catalog !is CatalogState.Loading,
+                                moreCount = if (filter == LibFilter.ALL) catalogMore else 0,
+                                onLoadMore = { repo.loadMoreCatalog() },
                                 onOpen = { g -> onOpenViewer(filtered, filtered.indexOf(g).coerceAtLeast(0)) },
                                 onToggle = { key ->
                                     selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
@@ -768,6 +777,8 @@ private fun GroupGrid(
     mode: GroupMode,
     selectedKeys: Set<String>,
     hiEnabled: Boolean,
+    moreCount: Int,
+    onLoadMore: () -> Unit,
     onOpen: (ShotGroup) -> Unit,
     onToggle: (String) -> Unit,
     repo: CameraRepository
@@ -788,6 +799,12 @@ private fun GroupGrid(
     }
     LaunchedEffect(nearEnd, shown) {
         if (nearEnd) visibleCount = minOf(shown + LIB_PAGE_SIZE, latestGroups.size)
+    }
+    // scrolled to the very end of what is loaded while the card still has older files: pull the
+    // next page (the repository ignores the call while another catalog job is running)
+    val latestMore by rememberUpdatedState(moreCount)
+    LaunchedEffect(nearEnd, shown, moreCount) {
+        if (nearEnd && shown >= latestGroups.size && latestMore > 0) onLoadMore()
     }
 
     // rows = date headings interleaved with the first [shown] shots (paging still counts shots)
@@ -853,6 +870,32 @@ private fun GroupGrid(
                         fontSize = 12.sp,
                         color = Sub
                     )
+                }
+            }
+        } else if (moreCount > 0) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Pressable(onClick = onLoadMore, scaleDown = 0.94f) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Field)
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "加载更多（还有 $moreCount 个文件）",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Ink
+                            )
+                        }
+                    }
                 }
             }
         }

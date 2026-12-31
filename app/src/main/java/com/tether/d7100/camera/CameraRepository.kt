@@ -280,6 +280,7 @@ class CameraRepository(context: Context) {
             _lens.value = LensState()
             resetLensTracking()
             _objects.value = emptyList()
+            resetCatalogPaging()
             _catalog.value = CatalogState.Idle
             _capture.value = CaptureState.Idle
             _storage.value = null
@@ -301,6 +302,7 @@ class CameraRepository(context: Context) {
         _lens.value = LensState()
         resetLensTracking()
         _objects.value = emptyList()
+        resetCatalogPaging()
         _catalog.value = CatalogState.Idle
         _capture.value = CaptureState.Idle
         _storage.value = null
@@ -855,6 +857,23 @@ class CameraRepository(context: Context) {
 
     private var catalogJob: Job? = null
 
+    /** Automatic first page per connection: only the newest N shots' metadata is read. */
+    private val CATALOG_PAGE_SIZE = 50
+
+    /** All object handles on the card, newest (highest) first; memory only, refreshed per pass. */
+    @Volatile
+    private var catalogHandles: IntArray = IntArray(0)
+
+    private val _catalogMore = MutableStateFlow(0)
+
+    /** How many files on the card are not loaded into the gallery yet (loaded on demand). */
+    val catalogMore: StateFlow<Int> = _catalogMore
+
+    private fun resetCatalogPaging() {
+        catalogHandles = IntArray(0)
+        _catalogMore.value = 0
+    }
+
     @Volatile
     private var catalogRerun = false
 
@@ -941,16 +960,20 @@ class CameraRepository(context: Context) {
             if (!quiet) _catalog.value = CatalogState.Loading(0, 0)
             waitForHeavyIo()
             if (session !== s) return
-            val handles = s.getObjectHandles(storageId)
+            // newest handles first; the card's directory is read once per pass (one command)
+            val handles = s.getObjectHandles(storageId).sortedDescending()
             val existing = _objects.value
             if (existing.isEmpty()) {
-                // first pass after connecting: read metadata progressively, newest handles first
-                _catalog.value = CatalogState.Loading(0, handles.size)
-                val ordered = handles.sortedDescending()
-                val out = ArrayList<CameraObject>(ordered.size)
+                // first pass after connecting: only the newest CATALOG_PAGE_SIZE shots are read so
+                // the SD card is not scanned end-to-end on every connection; the rest stay on the
+                // card and are fetched page by page when the user taps "加载更多"
+                catalogHandles = handles.toIntArray()
+                val page = handles.take(CATALOG_PAGE_SIZE)
+                _catalog.value = CatalogState.Loading(0, page.size)
+                val out = ArrayList<CameraObject>(page.size)
                 var done = 0
                 var lastPublish = 0L
-                for (h in ordered) {
+                for (h in page) {
                     if (heavyIo) {
                         waitForHeavyIo()
                         if (session !== s || _connection.value !is ConnectionState.Connected) return
@@ -962,10 +985,10 @@ class CameraRepository(context: Context) {
                     }
                     done++
                     val now = SystemClock.elapsedRealtime()
-                    if (done == ordered.size || done % 6 == 0 || now - lastPublish > 200) {
+                    if (done == page.size || done % 6 == 0 || now - lastPublish > 200) {
                         lastPublish = now
                         _objects.value = out.toList()
-                        _catalog.value = CatalogState.Loading(done, ordered.size)
+                        _catalog.value = CatalogState.Loading(done, page.size)
                     }
                 }
                 val newest = sortedByNewest(out)
@@ -973,7 +996,9 @@ class CameraRepository(context: Context) {
                 out.addAll(newest)
                 _objects.value = out
                 _catalog.value = CatalogState.Loaded(out.size)
-                log("目录读取完成，共 ${out.size} 个文件")
+                val remaining = (handles.size - page.size).coerceAtLeast(0)
+                _catalogMore.value = remaining
+                log("目录读取完成：读取最新 ${out.size} 张（存储卡共 ${handles.size} 个文件，其余 $remaining 个未加载，可点「加载更多」）")
                 out.firstOrNull()?.let { o ->
                     log(
                         "目录首项（最新）：${o.filename} 拍摄日期=「${o.captureDate}」" +
@@ -983,11 +1008,14 @@ class CameraRepository(context: Context) {
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
             } else {
                 // incremental: the handle list is the only card access; metadata is fetched only
-                // for handles that appeared since the last pass, removed handles are dropped.
-                val local = existing.mapTo(HashSet()) { it.handle }
+                // for handles that appeared since the last pass (or were never scanned), removed
+                // handles are dropped. Handles already listed but not yet paged in stay unloaded.
                 val remote = handles.toHashSet()
+                val local = existing.mapTo(HashSet()) { it.handle }
+                val known = catalogHandles.toHashSet()
                 val removed = local.filter { it !in remote }
-                val added = handles.filter { it !in local }.sortedDescending()
+                val added = handles.filter { it !in known }.sortedDescending()
+                catalogHandles = handles.toIntArray()
                 var fresh = existing.filter { it.handle in remote }
                 var addedObjects = 0
                 for (h in added) {
@@ -1009,7 +1037,9 @@ class CameraRepository(context: Context) {
                     runCatching { _storage.value = s.getStorageInfo(storageId) }
                 }
                 _catalog.value = CatalogState.Loaded(fresh.size)
-                if (!quiet) log("图库刷新完成（检查 ${handles.size} 个句柄）")
+                val loadedNow = fresh.mapTo(HashSet()) { it.handle }
+                _catalogMore.value = handles.count { it !in loadedNow }
+                if (!quiet) log("图库刷新完成（检查 ${handles.size} 个句柄，已加载 ${fresh.size} 个）")
             }
         } catch (e: CancellationException) {
             throw e
@@ -1019,6 +1049,52 @@ class CameraRepository(context: Context) {
                 _catalog.value = CatalogState.Error(e.message ?: "读取目录失败")
             } else if (_catalog.value is CatalogState.Loading) {
                 _catalog.value = CatalogState.Loaded(_objects.value.size)
+            }
+        }
+    }
+
+    /**
+     * Loads the next page of shots from the card (the handles were already listed during the
+     * first pass; only their metadata is read now). Triggered by the gallery's "加载更多".
+     */
+    fun loadMoreCatalog() {
+        if (demoMode) return
+        if (catalogJob?.isActive == true) return
+        catalogJob = appScope.launch {
+            try {
+                val s = session ?: return@launch
+                if (_connection.value !is ConnectionState.Connected) return@launch
+                val loaded = _objects.value.mapTo(HashSet()) { it.handle }
+                val next = catalogHandles.filter { it !in loaded }.take(CATALOG_PAGE_SIZE)
+                if (next.isEmpty()) {
+                    _catalogMore.value = 0
+                    return@launch
+                }
+                log("加载更多：读取下一批 ${next.size} 张（已加载 ${loaded.size} / 共 ${catalogHandles.size}）")
+                waitForHeavyIo()
+                var fresh = _objects.value
+                var added = 0
+                for (h in next) {
+                    if (session !== s || _connection.value !is ConnectionState.Connected) return@launch
+                    if (heavyIo) waitForHeavyIo()
+                    try {
+                        val raw = s.getObjectInfo(h).toCameraObject() ?: continue
+                        val obj = applyStoredCaptureTime(raw)
+                        fresh = listOf(obj) + fresh
+                        added++
+                    } catch (_: PtpException) {
+                    }
+                }
+                fresh = sortedByNewest(fresh)
+                _objects.value = fresh
+                _catalog.value = CatalogState.Loaded(fresh.size)
+                val loadedNow = fresh.mapTo(HashSet()) { it.handle }
+                _catalogMore.value = catalogHandles.count { it !in loadedNow }
+                log("加载更多完成：新增 $added，已加载 ${fresh.size} / ${catalogHandles.size}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("加载更多失败：${e.message}")
             }
         }
     }
@@ -1086,6 +1162,8 @@ class CameraRepository(context: Context) {
                     d.complete(null)
                     continue
                 }
+                // embedded thumbnails sometimes carry EXIF; free chance to learn the date
+                runCatching { adoptExifDate(req.handle, bytes) }
                 val bmp = decodeSampled(bytes, 600)
                 if (bmp == null) {
                     thumbFailed.add(req.handle)
@@ -1185,6 +1263,7 @@ class CameraRepository(context: Context) {
                 if (s != null && s.largeThumbSupported != false) {
                     val bytes = runCatching { s.getNikonLargeThumb(obj.handle) }.getOrNull()
                     if (bytes != null && bytes.isNotEmpty()) {
+                        runCatching { adoptExifDate(obj.handle, bytes) }
                         runCatching {
                             previewDir.mkdirs()
                             lgFile.writeBytes(bytes)
@@ -1250,6 +1329,8 @@ class CameraRepository(context: Context) {
                 val jpeg = bytes?.let {
                     if (obj.kind == ObjectKind.RAW) runCatching { RawPreview.extractJpeg(it) }.getOrNull() else it
                 }
+                // the original carries the real DateTimeOriginal; adopt it for undated shots
+                if (jpeg != null && jpeg.size > 16) runCatching { adoptExifDate(obj.handle, jpeg) }
                 val bmp = jpeg?.let { decodeSampled(it, FULL_MAX_DIM, Bitmap.Config.ARGB_8888) }
                 if (bmp != null) {
                     val ib = bmp.asImageBitmap()
@@ -1341,6 +1422,33 @@ class CameraRepository(context: Context) {
     // ------------------------------------------------------------------ EXIF (flash details etc.)
 
     private val exifMemory = object : LruCache<Int, ExifLite.Photo>(64) {}
+
+    /**
+     * The body's PTP dates are unusable on some firmware and photos shot without USB never got a
+     * phone time either. Every JPEG / large-thumbnail / original that passes through the app is
+     * inspected for EXIF DateTimeOriginal; when found, the date is remembered for this file and
+     * the gallery entry is re-sorted immediately.
+     */
+    private fun adoptExifDate(handle: Int, jpeg: ByteArray) {
+        val cur = _objects.value.firstOrNull { it.handle == handle } ?: return
+        if (PhotoDates.day(cur.dateRaw) != null) return
+        val photo = runCatching { ExifLite.parse(jpeg) }.getOrNull() ?: return
+        val raw = photo.dateTaken ?: return
+        val day = PhotoDates.day(raw) ?: return
+        val digits = raw.filter(Char::isDigit)
+        if (digits.length < 14) return
+        val stamp = day + "T" + digits.substring(8, 14)
+        val base = cur.filename.substringBeforeLast('.').lowercase()
+        val millis = runCatching {
+            java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss", java.util.Locale.US).parse(stamp)?.time
+        }.getOrNull()
+        if (millis != null && base.isNotBlank()) {
+            runCatching { captureTimesPrefs.edit().putLong(base, millis).apply() }
+        }
+        val updated = cur.copy(captureDate = stamp, modDate = stamp)
+        _objects.value = sortedByNewest(_objects.value.map { if (it.handle == handle) updated else it })
+        log("照片日期取自 EXIF：${updated.filename} → ${PhotoDates.pretty(stamp)}")
+    }
 
     /**
      * Reads the EXIF block (flash settings, lens, exposure) of a shot from the bytes already
