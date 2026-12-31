@@ -61,4 +61,18 @@ class GroupObjectsTest {
         assertEquals("视频", g.formatLabel)
         assertEquals(ObjectKind.VIDEO, g.primary.kind)
     }
+
+    @Test
+    fun sameHandleWithDifferentNamesCollapsesToOneShot() {
+        // regression: a just-captured object inserted under a placeholder name and then read
+        // again from the catalog with its real name used to show the photo twice
+        val objs = listOf(
+            obj(77, "IMG_77.JPG", "20261231T235500", ObjectKind.JPEG, 8_000_000L),
+            obj(77, "DSC_4911.JPG", "20261231T235500", ObjectKind.JPEG, 8_000_000L),
+            obj(76, "DSC_4910.JPG", "20261231T235400", ObjectKind.JPEG, 7_000_000L)
+        )
+        val groups = groupObjects(objs)
+        assertEquals(2, groups.size)
+        assertEquals(1, groups.count { it.files.any { f -> f.handle == 77 } })
+    }
 }

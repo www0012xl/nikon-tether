@@ -44,7 +44,8 @@ fun groupObjects(objects: List<CameraObject>): List<ShotGroup> {
     }
 
     val map = LinkedHashMap<String, Holder>()
-    for (obj in objects) {
+    // a file can only ever belong to one shot: guard against a handle appearing twice
+    for (obj in objects.distinctBy { it.handle }) {
         val base = obj.filename.substringBeforeLast('.').ifBlank { obj.filename }
         val key = base.lowercase()
         val h = map.getOrPut(key) { Holder(base) }

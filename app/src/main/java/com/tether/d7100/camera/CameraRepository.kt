@@ -973,9 +973,16 @@ class CameraRepository(context: Context) {
         list.sortedWith(
             compareByDescending<CameraObject> { PhotoDates.epoch(it.dateRaw) ?: Long.MIN_VALUE }
                 .thenByDescending { it.handle }
-        )
+        ).distinctBy { it.handle } // one entry per object handle, never a duplicated shot
 
-    private suspend fun runCatalogPass(quiet: Boolean) {
+    /** Registers a handle as known so the next incremental pass doesn't re-fetch it as new. */
+    private fun markHandleKnown(handle: Int) {
+        val cur = catalogHandles
+        if (cur.contains(handle)) return
+        catalogHandles = intArrayOf(handle) + cur
+    }
+
+    private suspend fun runCatalogPass(quiet: Boolean, attempt: Int = 0) {
         val s = session ?: return
         if (_connection.value !is ConnectionState.Connected) return
         try {
@@ -1038,7 +1045,11 @@ class CameraRepository(context: Context) {
                 val removed = local.filter { it !in remote }
                 val added = handles.filter { it !in known }.sortedDescending()
                 catalogHandles = handles.toIntArray()
-                var fresh = existing.filter { it.handle in remote }
+                // drop entries whose handle is about to be re-read, so a shot inserted by a live
+                // capture can never end up twice (once with the name read during capture, once
+                // with the final name from the catalog pass -> two identical photos in gallery)
+                val addSet = added.toHashSet()
+                var fresh = existing.filter { it.handle in remote && it.handle !in addSet }
                 var addedObjects = 0
                 for (h in added) {
                     try {
@@ -1067,6 +1078,18 @@ class CameraRepository(context: Context) {
             throw e
         } catch (e: Exception) {
             log("读取目录失败：${e.message}")
+            // the body is still flushing the buffer after a shot / writing the card: the USB
+            // session times out. Heal it and retry the pass once instead of leaving the gallery
+            // stuck with an error (observed on a real D7100 right after capture).
+            if (e is PtpIoException && attempt == 0 && _connection.value is ConnectionState.Connected) {
+                log("目录读取遇 USB 异常，尝试恢复会话后重试…")
+                runCatching { healSession(s) }
+                delay(300)
+                if (session === s && _connection.value is ConnectionState.Connected) {
+                    runCatalogPass(quiet, attempt = 1)
+                    return
+                }
+            }
             if (!quiet && _connection.value is ConnectionState.Connected) {
                 _catalog.value = CatalogState.Error(e.message ?: "读取目录失败")
             } else if (_catalog.value is CatalogState.Loading) {
@@ -2673,6 +2696,7 @@ class CameraRepository(context: Context) {
                 if (PhotoDates.day(o.dateRaw) != null) o else recordCaptureTime(o)
             }
             if (obj != null) {
+                markHandleKnown(obj.handle)
                 _objects.value = listOf(obj) + _objects.value.filter { it.handle != obj.handle }
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
                 log("录像已保存：${obj.filename}（${Fmt.bytes(obj.size)}，时长约 $durText）")
@@ -2808,7 +2832,9 @@ class CameraRepository(context: Context) {
                     }
                     if (handle != null) {
                         val oi = runCatching { withContext(Dispatchers.IO) { s.getObjectInfo(handle) } }.getOrNull()
-                        if (oi != null) {
+                        // the object entry appears before the camera finishes naming it: wait for
+                        // a real filename instead of inserting a placeholder "IMG_<handle>" copy
+                        if (oi != null && oi.filename.isNotBlank()) {
                             val raw = oi.toCameraObject()
                             if (raw != null) {
                                 delay(250) // let the camera finish flushing the file
@@ -2816,7 +2842,8 @@ class CameraRepository(context: Context) {
                                 // always remember the phone clock for shots taken from the app
                                 val obj = recordCaptureTime(raw)
                                 found = obj
-                                _objects.value = listOf(obj) + _objects.value.filter { it.handle != obj.handle }
+                                markHandleKnown(obj.handle)
+                                _objects.value = (listOf(obj) + _objects.value.filter { it.handle != obj.handle })
                                 if (_catalog.value is CatalogState.Loaded) {
                                     _catalog.value = CatalogState.Loaded(_objects.value.size)
                                 }
