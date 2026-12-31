@@ -177,41 +177,48 @@ fun LibraryScreen(
         ) {
             Spacer(Modifier.height(10.dp))
 
-            // header (refresh lives in pull-to-refresh, selection lives on each tile)
+            // header: big title with the item counts beneath it, grouping switch on the right
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 22.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
-                Text(
-                    text = "图库",
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Ink,
-                    letterSpacing = (-0.8).sp,
-                    modifier = Modifier.weight(1f)
-                )
-                val load = catalog as? CatalogState.Loading
-                when {
-                    load != null && (load.done > 0 || load.total > 0 || objects.isNotEmpty()) -> {
-                        Text(
-                            text = if (load.total > 0) "正在读取 ${load.done}/${load.total}" else "正在读取目录…",
-                            fontSize = 12.sp,
-                            color = Sub,
-                            modifier = Modifier.padding(bottom = 6.dp)
-                        )
-                    }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "图库",
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Ink,
+                        letterSpacing = (-0.8).sp
+                    )
+                    val load = catalog as? CatalogState.Loading
+                    when {
+                        load != null && (load.done > 0 || load.total > 0 || objects.isNotEmpty()) -> {
+                            Text(
+                                text = if (load.total > 0) "正在读取 ${load.done}/${load.total}" else "正在读取目录…",
+                                fontSize = 12.sp,
+                                color = Sub,
+                                modifier = Modifier.padding(top = 1.dp)
+                            )
+                        }
 
-                    objects.isNotEmpty() -> {
-                        Text(
-                            text = "共 ${groups.size} 项 · JPG ${counts[LibFilter.JPG] ?: 0} · RAW ${counts[LibFilter.RAW] ?: 0}",
-                            fontSize = 12.sp,
-                            color = Sub,
-                            modifier = Modifier.padding(bottom = 6.dp)
-                        )
+                        objects.isNotEmpty() -> {
+                            Text(
+                                text = "共 ${groups.size} 项 · JPG ${counts[LibFilter.JPG] ?: 0} · RAW ${counts[LibFilter.RAW] ?: 0}",
+                                fontSize = 12.sp,
+                                color = Sub,
+                                modifier = Modifier.padding(top = 1.dp)
+                            )
+                        }
                     }
                 }
+                Spacer(Modifier.width(12.dp))
+                GroupModeSegmented(
+                    mode = groupMode,
+                    onChange = { groupMode = it },
+                    modifier = Modifier.padding(bottom = 4.dp)
+                )
             }
 
             Spacer(Modifier.height(12.dp))
@@ -230,21 +237,6 @@ fun LibraryScreen(
                         count = counts[f] ?: 0,
                         selected = f == filter,
                         onClick = { filter = f }
-                    )
-                }
-                // date grouping switch: headings per day or per month
-                Box(
-                    Modifier
-                        .padding(horizontal = 4.dp)
-                        .width(1.dp)
-                        .height(22.dp)
-                        .background(Hair)
-                )
-                GroupMode.entries.forEach { m ->
-                    ModeChip(
-                        label = m.label,
-                        selected = m == groupMode,
-                        onClick = { groupMode = m }
                     )
                 }
             }
@@ -767,27 +759,49 @@ private fun DateHeader(title: String, count: Int) {
     }
 }
 
+/** Header switch for the gallery grouping: 按日 (one heading per day) or 按月 (per month). */
 @Composable
-private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(
-        targetValue = if (selected) Ink else Color.Transparent,
-        animationSpec = tween(200),
-        label = "modeBg"
-    )
-    val fg by animateColorAsState(
-        targetValue = if (selected) Color.White else Sub,
-        animationSpec = tween(200),
-        label = "modeFg"
-    )
-    Pressable(scaleDown = 0.92f, onClick = onClick) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(bg, RoundedCornerShape(50))
-                .then(if (selected) Modifier else Modifier.border(1.dp, Hair, RoundedCornerShape(50)))
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg)
+private fun GroupModeSegmented(
+    mode: GroupMode,
+    onChange: (GroupMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Field)
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GroupMode.entries.forEach { m ->
+            val selected = m == mode
+            val bg by animateColorAsState(
+                targetValue = if (selected) Ink else Color.Transparent,
+                animationSpec = tween(200),
+                label = "segBg"
+            )
+            val fg by animateColorAsState(
+                targetValue = if (selected) Color.White else Sub,
+                animationSpec = tween(200),
+                label = "segFg"
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(bg)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { if (!selected) onChange(m) }
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = m.label,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = fg
+                )
+            }
         }
     }
 }

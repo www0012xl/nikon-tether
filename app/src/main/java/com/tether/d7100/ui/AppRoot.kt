@@ -61,7 +61,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tether.d7100.camera.CameraRepository
-import com.tether.d7100.camera.CameraSetting
 import com.tether.d7100.camera.ConnectionState
 import com.tether.d7100.camera.ShotGroup
 import com.tether.d7100.camera.objectsForSave
@@ -89,8 +88,6 @@ fun AppRoot(repo: CameraRepository) {
     var viewer by remember { mutableStateOf<ViewerTarget?>(null) }
     var saveRequest by remember { mutableStateOf<List<ShotGroup>?>(null) }
     var sheetGroups by remember { mutableStateOf<List<ShotGroup>>(emptyList()) }
-    var pickedSetting by remember { mutableStateOf<CameraSetting?>(null) }
-    var settingOpen by remember { mutableStateOf(false) }
     var liveOpen by remember { mutableStateOf(false) }
 
     val connected = connection is ConnectionState.Connected
@@ -101,7 +98,6 @@ fun AppRoot(repo: CameraRepository) {
         if (!connected) {
             viewer = null
             saveRequest = null
-            settingOpen = false
             liveOpen = false
         }
     }
@@ -156,10 +152,6 @@ fun AppRoot(repo: CameraRepository) {
                                 onDemoCycleLens = { repo.demoCycleLens() },
                                 onOpenLiveView = { liveOpen = true },
                                 settings = cameraSettings,
-                                onSettingClick = { st ->
-                                    pickedSetting = st
-                                    settingOpen = true
-                                },
                                 onRefreshSettings = { repo.refreshCameraSettings() }
                             )
 
@@ -239,18 +231,6 @@ fun AppRoot(repo: CameraRepository) {
                     repo.stopLiveView()
                     liveOpen = false
                 }
-            )
-        }
-
-        // ---- camera setting picker (above tab bar and everything else)
-        val picked = pickedSetting
-        if (picked != null) {
-            val fresh = cameraSettings.firstOrNull { it.code == picked.code } ?: picked
-            SettingPickerSheet(
-                visible = settingOpen,
-                setting = fresh,
-                onDismiss = { settingOpen = false },
-                onApply = { v -> repo.applyCameraSetting(fresh.code, v) }
             )
         }
 

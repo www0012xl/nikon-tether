@@ -624,20 +624,25 @@ class CameraRepository(context: Context) {
             )
         val bias = 0
         return listOf(
-            mk(Ptp.PROP_FNUMBER, "光圈", SettingFormat.APERTURE, listOf(350, 400, 450, 500, 560, 800), 450),
-            mk(Ptp.PROP_EXPOSURE_TIME, "快门", SettingFormat.SHUTTER, listOf(10, 20, 40, 80, 167, 333, 1000), 40),
-            mk(Ptp.PROP_EXPOSURE_INDEX, "ISO", SettingFormat.ISO, listOf(100, 200, 400, 800, 1600, 3200), 400),
+            mk(
+                Ptp.PROP_FNUMBER, "光圈", SettingFormat.APERTURE,
+                listOf(350, 400, 450, 500, 560, 630, 710, 800), 450
+            ),
+            mk(
+                Ptp.PROP_EXPOSURE_TIME, "快门", SettingFormat.SHUTTER,
+                listOf(10, 20, 40, 80, 100, 200, 400, 1000), 40
+            ),
+            mk(
+                Ptp.PROP_EXPOSURE_INDEX, "ISO", SettingFormat.ISO,
+                listOf(100, 200, 320, 400, 500, 640, 800, 1250, 1600, 3200), 400
+            ),
+            mk(
+                Ptp.PROP_EXPOSURE_BIAS, "曝光补偿", SettingFormat.BIAS,
+                listOf(-2000, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 2000), bias
+            ),
             mk(Ptp.PROP_EXPOSURE_PROGRAM, "曝光模式", SettingFormat.PROGRAM, listOf(1, 2, 3, 4), 3),
             mk(Ptp.PROP_METERING_MODE, "测光模式", SettingFormat.METERING, listOf(0x0001, 0x0002, 0x0003, 0x0004), 0x0002),
-            mk(Ptp.PROP_FOCUS_MODE, "对焦模式", SettingFormat.FOCUS_MODE, listOf(0x0001, 0x0002), 0x0002),
-            CameraSetting(
-                code = Ptp.PROP_EXPOSURE_BIAS,
-                label = "曝光补偿",
-                valueText = formatSettingValue(SettingFormat.BIAS, bias),
-                rawValue = bias,
-                options = emptyList(),
-                editable = false
-            )
+            mk(Ptp.PROP_FOCUS_MODE, "对焦模式", SettingFormat.FOCUS_MODE, listOf(0x0001, 0x0002), 0x0002)
         )
     }
 
@@ -2269,7 +2274,15 @@ class CameraRepository(context: Context) {
                 disk(previewDir, "$handle.bin").writeBytes(bytes)
             }
             val base = name.substring(4, 8).toIntOrNull() ?: 4800
-            val minute = (base - 4800).coerceIn(0, 59)
+            // spread the demo shots over several days and months so the date/month sections,
+            // incremental refresh and "newest first" ordering can all be exercised
+            val (day, minute) = when {
+                base >= 4814 -> "20261230" to (41 + (base - 4814)).coerceAtMost(59)   // 19 shots
+                base >= 4808 -> "20261229" to (30 + (base - 4808))                    // 6 shots
+                base >= 4804 -> "20261115" to (30 + (base - 4804))                    // 4 shots
+                base >= 4802 -> "20261003" to (15 + (base - 4802))                    // 2 shots
+                else -> "20250818" to (20 + (base - 4800))                            // 2 shots
+            }
             objs.add(
                 CameraObject(
                     handle = handle,
@@ -2282,7 +2295,7 @@ class CameraRepository(context: Context) {
                     },
                     width = if (kind == ObjectKind.VIDEO) 1920 else 6000,
                     height = if (kind == ObjectKind.VIDEO) 1080 else 4000,
-                    captureDate = "20261230T09${minute.toString().padStart(2, '0')}15",
+                    captureDate = "${day}T09${minute.toString().padStart(2, '0')}15",
                     kind = kind
                 )
             )
