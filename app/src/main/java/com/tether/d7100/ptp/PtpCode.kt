@@ -124,23 +124,40 @@ object Ptp {
      * 0x8003 red-eye fill, 0x8004 external sync.
      */
     fun flashModeLabel(value: Int?): String? = when (value) {
+        null -> null
+        // standard PTP FlashMode (0x500C): auto / off / fill / red-eye auto / red-eye fill / ext sync
+        0x0000 -> "自动闪光"
         0x0001 -> "自动闪光"
         0x0002 -> "闪光关闭"
+        0x0003 -> "强制闪光"
+        0x0004 -> "防红眼自动"
+        0x0005 -> "防红眼补光"
+        0x0006 -> "外接同步"
+        // Nikon vendor bit pattern seen on DSLRs
         0x8001 -> "强制闪光"
         0x8002 -> "防红眼自动"
         0x8003 -> "防红眼补光"
         0x8004 -> "外接同步"
-        else -> null
+        0x8005 -> "慢速同步"
+        0x8006 -> "后帘同步"
+        0x8007 -> "关闭"
+        0x8008 -> "自动闪光"
+        0x8009 -> "自动慢速同步"
+        // never leave the card blank: show the raw code the body reported
+        else -> "闪光模式 0x%04X".format(value)
     }
 
     /** One-line explanation shown under the flash mode on the camera home card. */
     fun flashModeDesc(value: Int?): String? = when (value) {
-        0x0001 -> "光线不足时机身闪光灯自动闪光"
-        0x0002 -> "闪光灯已关闭"
-        0x8001 -> "每次拍摄机身闪光灯都会闪光"
-        0x8002 -> "弱光自动闪光，并预闪减轻红眼"
-        0x8003 -> "预闪减轻红眼后补光"
-        0x8004 -> "由外接同步端子触发闪光"
+        0x0000, 0x0001, 0x8008 -> "光线不足时机身闪光灯自动闪光"
+        0x0002, 0x8007 -> "闪光灯已关闭"
+        0x0003, 0x8001 -> "每次拍摄机身闪光灯都会闪光"
+        0x0004, 0x8002 -> "弱光自动闪光，并预闪减轻红眼"
+        0x0005, 0x8003 -> "预闪减轻红眼后补光"
+        0x0006, 0x8004 -> "由外接同步端子触发闪光"
+        0x8005 -> "慢速快门时自动补光"
+        0x8006 -> "在快门即将关闭时闪光"
+        0x8009 -> "自动闪光并配慢速快门"
         else -> null
     }
 

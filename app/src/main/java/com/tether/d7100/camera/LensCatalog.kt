@@ -66,10 +66,14 @@ object LensCatalog {
 
     fun byId(id: String?): LensSpec? = lenses.firstOrNull { it.id == id }
 
-    /** Could [lens] physically be at [focal] mm and f/[aperture]? */
+    /**
+     * Could [lens] physically be at [focal] mm and f/[aperture]? Tolerances absorb 1/3-stop
+     * rounding and small focal rounding differences the body reports (e.g. 50 mm f/1.8 may come
+     * back as 50.0 / f/1.76 or f/2.0 depending on the exposure mode).
+     */
     fun plausible(lens: LensSpec, focal: Double, aperture: Double): Boolean {
-        if (focal < lens.focalMin - 1.5 || focal > lens.focalMax + 2.0) return false
-        if (aperture < lens.maxApertureAt(focal) - 0.15) return false
+        if (focal < lens.focalMin - 2.5 || focal > lens.focalMax + 3.0) return false
+        if (aperture < lens.maxApertureAt(focal) - 0.35) return false
         return true
     }
 

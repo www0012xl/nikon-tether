@@ -470,9 +470,30 @@ class CameraRepository(context: Context) {
 
     private fun loadPropDescriptors(s: PtpSession) {
         for (code in LENS_PROPS) {
-            val desc = runCatching { s.getDevicePropDesc(code) }.getOrNull() ?: continue
+            val payload = runCatching { s.getDevicePropDescPayload(code) }.getOrNull()
+            val desc = payload?.let { runCatching { PtpSession.parsePropDesc(it) }.getOrNull() }
+            if (desc == null) {
+                log("属性 0x%04X 描述符不可用".format(code))
+                continue
+            }
             propTypes[code] = desc.dataType
-            log("属性 0x%04X 可用，类型 0x%04X，当前值 ${desc.currentValue}".format(code, desc.dataType))
+            val hex = payload.take(36).joinToString(" ") { "%02X".format(it) }
+            log(
+                "属性 0x%04X 可用 类型=0x%04X getSet=%d 当前=${desc.currentValue} form=%d 选项=%d 原始=[%s]"
+                    .format(code, desc.dataType, desc.getSet, desc.currentValue, desc.formFlag,
+                        desc.enumValues?.size ?: 0, hex)
+            )
+        }
+        // FlashMode (0x500C) is sometimes missing from the descriptor table even though a plain
+        // GetDevicePropValue answers: probe it directly with the standard UINT16 type
+        if (!propTypes.containsKey(Ptp.PROP_FLASH_MODE)) {
+            val direct = runCatching { s.getDevicePropValue(Ptp.PROP_FLASH_MODE, Ptp.DT_UINT16) }.getOrNull()
+            if (direct is Number) {
+                propTypes[Ptp.PROP_FLASH_MODE] = Ptp.DT_UINT16
+                log("属性 0x500C 描述符不可用，直接读取成功：值=0x%04X".format(direct.toInt()))
+            } else {
+                log("属性 0x500C 闪光模式读取失败（描述符和直接读取都无响应）")
+            }
         }
         propDescriptorsLoaded = true
         _lens.value = _lens.value.copy(supportedProps = propTypes.keys.toSet())
@@ -683,7 +704,7 @@ class CameraRepository(context: Context) {
         val desc = settingDescs[code] ?: return@withContext Result.failure(Exception("尚未读取到该设置"))
         val s = session ?: return@withContext Result.failure(Exception("相机未连接"))
         try {
-            if (!desc.writable) log("设置 ${def.label}：描述符标为只读，仍尝试写入 $newValue")
+            log("写入 ${def.label} = $newValue（0x%04X 类型 0x%04X getSet=%d）".format(code, desc.dataType, desc.getSet))
             val r = s.setDevicePropValue(code, desc.dataType, newValue)
             if (r.code != Ptp.RC_OK) {
                 log("设置 ${def.label} 失败：0x%04X %s".format(r.code, Ptp.responseName(r.code)))
@@ -806,17 +827,19 @@ class CameraRepository(context: Context) {
             return st.copy(lensSpec = cur, lensGeneration = lensGen)
         }
         if (cur == null) {
-            // nothing known yet: only attach a lens when the observation matches a modelled one,
-            // otherwise stay a bare body
-            val found = LensCatalog.identify(focal, ap)
-                ?: return st.copy(lensSpec = null, lensGeneration = lensGen)
+            val matched = LensCatalog.identify(focal, ap)
+            val found = matched ?: LensCatalog.generic(focal, ap)
             lensSpec = found
             lensGen += 1
             lensViolations = 0
             lensObsMin = focal
             lensObsMax = focal
             saveLastLens(found)
-            log("识别镜头：${found.name}（${focal}mm f/${ap}）")
+            if (matched != null) {
+                log("识别镜头：${found.name}（${"%.2f".format(focal)}mm f/${"%.2f".format(ap)}）")
+            } else {
+                log("未匹配到已建模镜头，使用通用模型：${found.name}（原始 0x5008/0x5007 折算 ${"%.2f".format(focal)}mm f/${"%.2f".format(ap)}）")
+            }
             return st.copy(lensSpec = found, lensGeneration = lensGen)
         }
         if (LensCatalog.plausible(cur, focal, ap)) {
@@ -831,18 +854,13 @@ class CameraRepository(context: Context) {
             return st.copy(lensSpec = cur, lensGeneration = lensGen)
         }
         lensViolations = 0
-        val found = LensCatalog.identify(focal, ap)
-        if (found == null) {
-            // cannot tell which lens this is -> detach and show the bare body
-            if (lensSpec != null) {
-                lensSpec = null
-                lensGen += 1
-                log("镜头无法识别，仅显示机身（${focal}mm f/${ap}）")
-            }
-            return st.copy(lensSpec = null, lensGeneration = lensGen)
-        }
+        val matched = LensCatalog.identify(focal, ap)
+        val found = matched ?: LensCatalog.generic(focal, ap)
         if (found.id == cur.id) {
             return st.copy(lensSpec = cur, lensGeneration = lensGen)
+        }
+        if (matched == null) {
+            log("镜头观测不匹配已建模镜头，改用通用模型（${"%.2f".format(focal)}mm f/${"%.2f".format(ap)}）")
         }
         lensSpec = found
         lensGen += 1
@@ -904,15 +922,19 @@ class CameraRepository(context: Context) {
      */
     fun autoRefreshCatalog() {
         if (demoMode) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastAutoCatalogAt < 3500L) return
-        lastAutoCatalogAt = now
-        val c = _catalog.value
-        if (c is CatalogState.Loading || c is CatalogState.Idle) return
-        if (_objects.value.isEmpty()) return
+        // busy states: try again on the next poll tick (the throttle is not consumed)
         if (heavyIo || captureBusy || liveViewActive) return
         if (_connection.value !is ConnectionState.Connected || session == null) return
-        requestCatalogRefresh(quiet = true)
+        val c = _catalog.value
+        if (c is CatalogState.Loading) return
+        if (catalogJob?.isActive == true) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAutoCatalogAt < 2500L) return
+        lastAutoCatalogAt = now
+        // a quiet check is only safe when the gallery already shows a loaded catalog; after an
+        // error / empty list the retry must be visible (and rebuild the first page)
+        val quiet = c is CatalogState.Loaded && _objects.value.isNotEmpty()
+        requestCatalogRefresh(quiet)
     }
 
     private fun requestCatalogRefresh(quiet: Boolean) {
@@ -2172,6 +2194,22 @@ class CameraRepository(context: Context) {
             }
             if (exitError != null) return@withContext
             log("实时取景已启动（ChangeCameraMode=$switchedMode）")
+            // photo/movie lever diagnostics: dump the descriptor and a direct read once
+            val mpPayload = runCatching { s.getDevicePropDescPayload(Ptp.PROP_NIKON_MOVIE_PROHIBIT) }.getOrNull()
+            if (mpPayload != null) {
+                val mpDesc = runCatching { PtpSession.parsePropDesc(mpPayload) }.getOrNull()
+                log(
+                    "0xD0A4 描述符 %dB 当前=%s 原始=[%s]".format(
+                        mpPayload.size, mpDesc?.currentValue?.toString() ?: "?",
+                        mpPayload.take(36).joinToString(" ") { "%02X".format(it) }
+                    )
+                )
+            } else {
+                val direct = runCatching {
+                    s.getDevicePropValue(Ptp.PROP_NIKON_MOVIE_PROHIBIT, Ptp.DT_UINT32)
+                }.getOrNull()
+                log("0xD0A4 描述符不可用，直接读取=${direct ?: "失败"}")
+            }
 
             // 4) DeviceReady (0x90C8) best effort when the body advertses it.
             if (Ptp.OP_NIKON_DEVICE_READY in ops) {

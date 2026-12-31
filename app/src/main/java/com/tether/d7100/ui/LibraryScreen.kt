@@ -148,13 +148,14 @@ fun LibraryScreen(
     // files still on the card that have not been paged in (the first pass only reads the newest 50)
     val catalogMore by repo.catalogMore.collectAsStateWithLifecycle()
 
-    // quiet incremental catalog check while the library is visible: only GetObjectHandles is
-    // sent every few seconds; metadata is fetched solely for files that are actually new.
+    // polling catalog check while the library is visible: an immediate check when entering the
+    // tab, then one every 2 s (the repository itself throttles and skips while the camera is
+    // busy); only GetObjectHandles is sent, metadata is read solely for files that are new.
     LaunchedEffect(Unit) {
+        repo.autoRefreshCatalog()
         while (true) {
-            delay(1500)
+            delay(2000)
             repo.autoRefreshCatalog()
-            delay(3500)
         }
     }
 
