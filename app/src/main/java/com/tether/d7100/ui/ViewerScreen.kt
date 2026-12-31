@@ -1240,51 +1240,49 @@ private fun ViewerInfoPanel(
                     val exifPhoto = exif
                     if (exifPhoto != null) {
                         PanelSectionLabel("拍摄信息", white)
-                        exifPhoto.flash?.let {
-                            DarkInfoRow("闪光灯", it.summary)
-                            DarkHairline()
-                        }
-                        // short exposure values share a 3-column grid instead of one row each
-                        val exposureCells = buildList {
-                            exifPhoto.focalLengthMm?.let { add("焦距" to "${Fmt.trimNumber(it, 1)} mm") }
-                            exifPhoto.fNumber?.let { add("光圈" to "f/${Fmt.trimNumber(it, 1)}") }
-                            exifPhoto.exposureTimeSec?.let { add("快门" to Fmt.shutter(it)) }
-                            exifPhoto.iso?.let { add("ISO" to it.toString()) }
-                            exifPhoto.exposureBiasEv?.let {
-                                val txt = if (it > 0) String.format(java.util.Locale.US, "+%.1f EV", it)
-                                else String.format(java.util.Locale.US, "%.1f EV", it)
-                                add("曝光补偿" to txt)
+                        InfoCard {
+                            exifPhoto.flash?.let {
+                                DarkInfoRow("闪光灯", it.summary)
+                                DarkHairline()
                             }
+                            // short exposure values share a 3-column grid instead of one row each
+                            val exposureCells = buildList {
+                                exifPhoto.focalLengthMm?.let { add("焦距" to "${Fmt.trimNumber(it, 1)} mm") }
+                                exifPhoto.fNumber?.let { add("光圈" to "f/${Fmt.trimNumber(it, 1)}") }
+                                exifPhoto.exposureTimeSec?.let { add("快门" to Fmt.shutter(it)) }
+                                exifPhoto.iso?.let { add("ISO" to it.toString()) }
+                                exifPhoto.exposureBiasEv?.let {
+                                    val txt = if (it > 0) String.format(java.util.Locale.US, "+%.1f EV", it)
+                                    else String.format(java.util.Locale.US, "%.1f EV", it)
+                                    add("曝光补偿" to txt)
+                                }
+                            }
+                            if (exposureCells.isNotEmpty()) {
+                                DarkInfoGrid(exposureCells, columns = 3)
+                                if (exifPhoto.lensModel != null) DarkHairline()
+                            }
+                            exifPhoto.lensModel?.let { DarkInfoRow("镜头", it) }
                         }
-                        if (exposureCells.isNotEmpty()) {
-                            Spacer(Modifier.height(4.dp))
-                            DarkInfoGrid(exposureCells, columns = 3)
-                            Spacer(Modifier.height(2.dp))
-                        }
-                        exifPhoto.lensModel?.let {
-                            DarkHairline()
-                            DarkInfoRow("镜头", it)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        PanelSectionLabel("文件信息", white)
+                        Spacer(Modifier.height(14.dp))
                     }
 
-                    Spacer(Modifier.height(4.dp))
-                    DarkInfoGrid(
-                        listOf(
-                            "格式" to group.formatLabel,
-                            "尺寸" to if (primary.width > 0 && primary.height > 0) "${primary.width} × ${primary.height}" else "—",
-                            "大小" to files.joinToString("  +  ") { "${it.kind.badge} ${Fmt.bytes(it.size)}" }
-                        ),
-                        columns = 3
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    DarkHairline()
-                    DarkInfoRow("文件", files.joinToString("\n") { it.filename })
-                    DarkHairline()
-                    DarkInfoRow("拍摄时间", Fmt.ptpDate(primary.captureDate).ifBlank { "—" })
-                    DarkHairline()
-                    DarkInfoRow("保存位置", "相册 / Pictures/Tether")
+                    PanelSectionLabel("文件信息", white)
+                    InfoCard {
+                        DarkInfoGrid(
+                            listOf(
+                                "格式" to group.formatLabel,
+                                "尺寸" to if (primary.width > 0 && primary.height > 0) "${primary.width} × ${primary.height}" else "—",
+                                "大小" to files.joinToString("  +  ") { "${it.kind.badge} ${Fmt.bytes(it.size)}" }
+                            ),
+                            columns = 3
+                        )
+                        DarkHairline()
+                        DarkInfoRow("文件", files.joinToString("\n") { it.filename })
+                        DarkHairline()
+                        DarkInfoRow("拍摄时间", Fmt.ptpDate(primary.captureDate).ifBlank { "—" })
+                        DarkHairline()
+                        DarkInfoRow("保存位置", "相册 / Pictures/Tether")
+                    }
 
                     if (group.hasRaw) {
                         Spacer(Modifier.height(8.dp))
@@ -1413,15 +1411,29 @@ private fun ViewerInfoPanel(
     }
 }
 
+/** Rounded translucent card that groups one info section (exposure / file). */
+@Composable
+private fun InfoCard(content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.White.copy(alpha = 0.06f))
+            .padding(horizontal = 14.dp, vertical = 2.dp)
+    ) {
+        content()
+    }
+}
+
 @Composable
 private fun PanelSectionLabel(text: String, white: Color) {
     Text(
         text = text,
-        fontSize = 11.5.sp,
+        fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
-        color = white.copy(alpha = 0.42f),
-        letterSpacing = 0.8.sp,
-        modifier = Modifier.padding(bottom = 2.dp)
+        color = white.copy(alpha = 0.55f),
+        letterSpacing = 0.6.sp,
+        modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 7.dp)
     )
 }
 
