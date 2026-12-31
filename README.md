@@ -6,8 +6,8 @@
 
 - 语言 / 栈：Kotlin · Jetpack Compose · 自研 PTP over USB（无第三方相机 SDK）· OpenGL ES 2.0（自写 PBR 风格 shader，无 3D 引擎依赖）
 - minSdk 29（Android 10+），targetSdk 35
-- 安装包：`../Tether-v1.0-release.apk`（约 8.1 MB，R8 压缩，debug 签名可直接安装）
-  调试 / 演示包：`../Tether-v1.0-debug.apk`（仅 debug 包带「演示模式」与「换镜头演示」）
+- 安装包：`../Tether-v1.1-release.apk`（约 8.1 MB，R8 压缩，debug 签名可直接安装）
+  调试 / 演示包：`../Tether-v1.1-debug.apk`（仅 debug 包带「演示模式」与「换镜头演示」）
 
 ## 三个 Tab
 
@@ -93,7 +93,8 @@ PTP 只提供焦距和 f-number，没有镜头型号，因此：
    ./gradlew :app:assembleDebug       # debug APK（含演示模式入口）
    ./gradlew :app:assembleRelease     # release APK（R8 压缩 + debug 签名，可直接安装）
    ```
-3. 产物在 `app/build/outputs/apk/debug/` 与 `app/build/outputs/apk/release/`。`settings.gradle.kts` 里优先配置了阿里云 Maven 镜像，访问 Google Maven / Maven Central 顺畅时可删掉镜像行。
+3. 产物在 `app/build/outputs/apk/debug/` 与 `app/build/outputs/apk/release/`；也可用 `./gradlew :app:exportReleaseApk :app:exportDebugApk` 直接复制到仓库上级目录并按版本命名（`Tether-v<versionName>-*.apk`）。
+4. **版本号**：`app/build.gradle.kts` 顶部 `appVersionCode` / `appVersionName`（当前 `2` / `1.1`），每轮发布两值一起递增；`versionCode` 必须严格增大，Android 才会当作升级安装（保留数据），系统设置里的应用版本显示 `versionName`。`settings.gradle.kts` 里优先配置了阿里云 Maven 镜像，访问 Google Maven / Maven Central 顺畅时可删掉镜像行。
 
 ## 技术要点
 

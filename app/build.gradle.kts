@@ -6,6 +6,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Bump both values for every published round: versionCode must strictly increase so Android
+// accepts the APK as an upgrade, versionName is what the system settings screen shows.
+val appVersionCode = 2
+val appVersionName = "1.1"
+
 android {
     namespace = "com.tether.d7100"
     compileSdk = 35
@@ -14,8 +19,8 @@ android {
         applicationId = "com.tether.d7100"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     buildTypes {
@@ -67,4 +72,31 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+}
+
+// Exports the built APKs next to the repo under a versioned name, so the files handed out can
+// never keep saying v1.0 while the code has moved on. Run:
+//   ./gradlew :app:exportReleaseApk :app:exportDebugApk
+val exportDir = rootProject.projectDir.parentFile
+tasks.register("exportReleaseApk") {
+    group = "distribution"
+    description = "Copies app-release.apk to ../Tether-v<versionName>-release.apk"
+    dependsOn("assembleRelease")
+    doLast {
+        val src = layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile
+        val dst = File(exportDir, "Tether-v$appVersionName-release.apk")
+        src.copyTo(dst, overwrite = true)
+        println("Exported ${dst.absolutePath}")
+    }
+}
+tasks.register("exportDebugApk") {
+    group = "distribution"
+    description = "Copies app-debug.apk to ../Tether-v<versionName>-debug.apk"
+    dependsOn("assembleDebug")
+    doLast {
+        val src = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile
+        val dst = File(exportDir, "Tether-v$appVersionName-debug.apk")
+        src.copyTo(dst, overwrite = true)
+        println("Exported ${dst.absolutePath}")
+    }
 }
