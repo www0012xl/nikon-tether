@@ -122,6 +122,7 @@ fun CameraScreen(
     onOpenLiveView: () -> Unit = {},
     settings: List<CameraSetting> = emptyList(),
     onHomeVisible: (Boolean) -> Unit = {},
+    onOpenLogs: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Polling of lens / flash / body-setting values only runs while this screen is visible and
@@ -172,20 +173,23 @@ fun CameraScreen(
                     letterSpacing = (-0.7).sp,
                     modifier = Modifier.weight(1f)
                 )
-                Row(
-                    modifier = Modifier
-                        .background(Green.copy(alpha = 0.12f), RoundedCornerShape(50))
-                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    StatusDot(Green, size = 7.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "已连接",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF1E8E3E)
-                    )
+                // tapping the "connected" pill opens the unified operation log
+                Pressable(onClick = onOpenLogs, scaleDown = 0.92f) {
+                    Row(
+                        modifier = Modifier
+                            .background(Green.copy(alpha = 0.12f), RoundedCornerShape(50))
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusDot(Green, size = 7.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "已连接",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF1E8E3E)
+                        )
+                    }
                 }
             }
 

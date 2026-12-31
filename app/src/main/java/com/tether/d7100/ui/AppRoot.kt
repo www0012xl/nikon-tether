@@ -89,6 +89,7 @@ fun AppRoot(repo: CameraRepository) {
     var saveRequest by remember { mutableStateOf<List<ShotGroup>?>(null) }
     var sheetGroups by remember { mutableStateOf<List<ShotGroup>>(emptyList()) }
     var liveOpen by remember { mutableStateOf(false) }
+    var logsOpen by remember { mutableStateOf(false) }
 
     val connected = connection is ConnectionState.Connected
     val model = (connection as? ConnectionState.Connected)?.model ?: "Nikon D7100"
@@ -102,6 +103,7 @@ fun AppRoot(repo: CameraRepository) {
         }
     }
 
+    BackHandler(enabled = logsOpen) { logsOpen = false }
     BackHandler(enabled = viewer != null) { viewer = null }
     BackHandler(enabled = saveRequest != null) { saveRequest = null }
 
@@ -122,10 +124,13 @@ fun AppRoot(repo: CameraRepository) {
                 ConnectScreen(
                     device = device,
                     connection = connection,
-                    logs = logs,
                     onConnect = { repo.connect() },
-                    onRescan = { repo.refreshDevice() },
-                    onDemo = { repo.enterDemoMode() }
+                    onRescan = {
+                        repo.note("重新扫描 USB 设备")
+                        repo.refreshDevice()
+                    },
+                    onDemo = { repo.enterDemoMode() },
+                    onOpenLogs = { logsOpen = true }
                 )
             } else {
                 Box(Modifier.fillMaxSize()) {
@@ -152,7 +157,8 @@ fun AppRoot(repo: CameraRepository) {
                                 onDemoCycleLens = { repo.demoCycleLens() },
                                 onOpenLiveView = { liveOpen = true },
                                 settings = cameraSettings,
-                                onHomeVisible = { repo.setHomePollActive(it) }
+                                onHomeVisible = { repo.setHomePollActive(it) },
+                                onOpenLogs = { logsOpen = true }
                             )
 
                             TAB_LIBRARY -> LibraryScreen(
@@ -251,6 +257,11 @@ fun AppRoot(repo: CameraRepository) {
                     }
                 }
             )
+        }
+
+        // ---- unified operation log sheet (top-most overlay)
+        if (logsOpen) {
+            LogSheet(logs = logs, onClose = { logsOpen = false })
         }
     }
 }

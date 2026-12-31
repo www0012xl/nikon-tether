@@ -1433,6 +1433,7 @@ class CameraRepository(context: Context) {
             kept + fresh
         }
         if (added) {
+            log("加入传输队列：" + objs.joinToString("、") { it.filename })
             transferSignal.trySend(Unit)
             if (_connection.value is ConnectionState.Connected) {
                 runCatching {
@@ -1460,6 +1461,7 @@ class CameraRepository(context: Context) {
     fun retryTransfer(handle: Int) {
         val cur = _transfers.value.firstOrNull { it.handle == handle } ?: return
         if (cur.state != TransferState.FAILED && cur.state != TransferState.CANCELLED) return
+        log("重试传输：${cur.filename}")
         updateTransfer(handle) {
             it.copy(
                 state = TransferState.QUEUED, transferred = 0, speedBps = 0, error = null,
@@ -1472,6 +1474,7 @@ class CameraRepository(context: Context) {
     fun retryAllFailed() {
         val failed = _transfers.value.filter { it.state == TransferState.FAILED }
         if (failed.isEmpty()) return
+        log("全部重试：${failed.size} 项")
         mutateTransfers { list ->
             list.map {
                 if (it.state == TransferState.FAILED) it.copy(
@@ -1489,11 +1492,15 @@ class CameraRepository(context: Context) {
     }
 
     fun clearFailedTransfers() {
+        val n = _transfers.value.count { it.state == TransferState.FAILED }
+        if (n > 0) log("清除失败传输：$n 项")
         mutateTransfers { list -> list.filter { it.state != TransferState.FAILED } }
     }
 
     /** Clears finished rows but keeps failed items so an error is never lost by accident. */
     fun clearFinishedTransfers() {
+        val n = _transfers.value.count { it.state == TransferState.DONE }
+        if (n > 0) log("清除已完成传输：$n 项")
         mutateTransfers { list ->
             list.filter { it.state == TransferState.RUNNING || it.state == TransferState.QUEUED || it.state == TransferState.FAILED }
         }
@@ -2792,12 +2799,76 @@ class CameraRepository(context: Context) {
     // ------------------------------------------------------------------ logging
 
     private fun log(msg: String) {
-        Log.d(TAG, msg)
-        val line = "${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())}  $msg"
+        val full = "$msg | ${stateSnapshot()}"
+        Log.d(TAG, full)
+        val line = "${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())}  $full"
         synchronized(logLock) {
-            _logs.value = (_logs.value + line).takeLast(80)
+            _logs.value = (_logs.value + line).takeLast(400)
         }
     }
+
+    /**
+     * One-line snapshot of everything useful for diagnosing a bug after the fact: app version,
+     * connection / session, lens exposure values, flash mode, battery, live view / recording /
+     * capture / transfer / IO flags, catalog state and storage. Appended to every log line.
+     */
+    private fun stateSnapshot(): String = runCatching {
+        val l = _lens.value
+        val conn = when (val c = _connection.value) {
+            is ConnectionState.Connected -> "已连接(${c.model})"
+            is ConnectionState.Connecting -> "连接中"
+            is ConnectionState.Failed -> "失败(${c.message})"
+            else -> "未连接"
+        }
+        val cap = when (val c = _capture.value) {
+            is CaptureState.Captured -> "已拍(${c.filename})"
+            is CaptureState.Error -> "错误(${c.message.take(24)})"
+            is CaptureState.Busy -> "拍摄中"
+            else -> "空闲"
+        }
+        val live = _liveView.value
+        val rec = _recording.value
+        val x = _transfers.value
+        val cat = when (val c = _catalog.value) {
+            is CatalogState.Loading -> "读取中${c.done}/${c.total}"
+            is CatalogState.Loaded -> "已读${c.count}"
+            is CatalogState.Error -> "失败"
+            else -> "空闲"
+        }
+        buildString {
+            append("v").append(BuildConfig.VERSION_NAME)
+            append(" conn=").append(conn)
+            append(" demo=").append(if (demoMode) 1 else 0)
+            append(" sess=").append(if (session?.sessionOpen == true) 1 else 0)
+            append(" props=").append(propTypes.size)
+            append(" poll=").append(if (homePollActive) 1 else 0)
+            append(" lens=").append(l.focalText ?: "-").append("mm/")
+                .append(l.apertureText ?: "-").append("/")
+                .append(l.shutterText ?: "-").append("/ISO")
+                .append(l.iso?.toString() ?: "-").append("/")
+                .append(l.biasText ?: "-").append("/bat")
+                .append(l.battery?.let { "$it%" } ?: "-").append("/")
+                .append(l.flashModeText ?: "-")
+            append(" live=").append(live.phase).append(if (liveViewActive) "(on)" else "")
+            append(" rec=").append(if (rec.active) "1" else "0")
+            append(" cap=").append(cap)
+            append(" xfer=q").append(x.count { it.state == TransferState.QUEUED })
+                .append("/r").append(x.count { it.state == TransferState.RUNNING })
+                .append("/d").append(x.count { it.state == TransferState.DONE })
+                .append("/f").append(x.count { it.state == TransferState.FAILED })
+            append(" io=").append(if (transferRunning) "T" else "-")
+                .append(if (previewRunning) "P" else "-")
+                .append(if (captureBusy) "C" else "-")
+            append(" cat=").append(cat)
+            append(" objs=").append(_objects.value.size)
+            _storage.value?.let { st ->
+                append(" sd=").append(st.description.ifBlank { "?" }).append(" free=").append(Fmt.bytes(st.freeSpace))
+            }
+        }
+    }.getOrElse { "ctx-err:${it.message ?: "?"}" }
+
+    /** Public hook so UI layers can record user actions in the same in-app operation log. */
+    fun note(action: String) = log(action)
 
     /**
      * NOTE: declared at the very end of the class body on purpose. Kotlin runs property initializers
@@ -2805,6 +2876,7 @@ class CameraRepository(context: Context) {
      * cache and flow declared above is already constructed.
      */
     init {
+        log("Tether 启动，等待相机连接")
         registerReceivers()
         refreshDeviceInternal()
         appScope.launch { lensPollLoop() }

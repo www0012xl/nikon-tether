@@ -159,6 +159,17 @@ fun ViewerScreen(
     val previews = remember { mutableStateMapOf<Int, ImageBitmap>() }
     val blurs = remember { mutableStateMapOf<Int, ImageBitmap>() }
     var showInfo by remember { mutableStateOf(false) }
+    // Downward swipe needs to be done twice to leave the preview (prevents accidental exits):
+    // the first one shows a hint pill, a second one within 2.5 s actually closes the viewer.
+    var exitHint by remember { mutableStateOf(false) }
+    var exitArmedAt by remember { mutableStateOf(0L) }
+    LaunchedEffect(exitHint) {
+        if (exitHint) {
+            delay(2500)
+            exitHint = false
+            exitArmedAt = 0L
+        }
+    }
     // per-photo look; the filter panel edits the photo on screen
     val filters = remember { mutableStateMapOf<Int, FilterSpec>() }
     var filterOpen by remember { mutableStateOf(false) }
@@ -172,6 +183,7 @@ fun ViewerScreen(
     LaunchedEffect(currentHandle) {
         filterOpen = false
         filterMsg = null
+        repo.note("查看照片：${currentGroup.baseName}（${currentGroup.formatLabel}）")
     }
     // nearest earlier page that already carries a non-default look, offered as "沿用上一张"
     val prevFilter: FilterSpec? = run {
@@ -239,13 +251,48 @@ fun ViewerScreen(
                 isActive = pagerState.currentPage == page && !showInfo,
                 onSwipeUp = { if (!showInfo && !filterOpen) showInfo = true },
                 onSwipeDown = {
-                    // one downward swipe closes an open sheet (parameters, then filters); another
-                    // one (with nothing open) leaves the full-screen preview
-                    if (showInfo) showInfo = false
-                    else if (filterOpen) filterOpen = false
-                    else onBack()
+                    // one downward swipe closes an open sheet (parameters, then filters); with
+                    // nothing open it arms the exit and a second swipe within 2.5 s leaves
+                    if (showInfo) {
+                        showInfo = false
+                        exitHint = false
+                    } else if (filterOpen) {
+                        filterOpen = false
+                        exitHint = false
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (exitHint && now - exitArmedAt <= 2500L) {
+                            onBack()
+                        } else {
+                            exitArmedAt = now
+                            exitHint = true
+                        }
+                    }
                 }
             )
+        }
+
+        // ---- first-swipe hint for the two-swipe exit
+        AnimatedVisibility(
+            visible = exitHint,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Box(
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(bottom = 54.dp)
+                    .background(Color.Black.copy(alpha = 0.66f), RoundedCornerShape(50))
+                    .padding(horizontal = 16.dp, vertical = 9.dp)
+            ) {
+                Text(
+                    text = "再下滑一次退出",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
 
         // ---- top bar
@@ -349,8 +396,8 @@ fun ViewerScreen(
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = if (currentGroup.video != null && currentGroup.jpg == null && currentGroup.raw == null)
-                        "点击播放 / 暂停 · 上滑查看参数 · 下滑退出"
-                    else "上滑查看参数 · 左右滑动切换 · 下滑退出",
+                        "点击播放 / 暂停 · 上滑查看参数 · 下滑两次退出"
+                    else "上滑查看参数 · 左右滑动切换 · 下滑两次退出",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium

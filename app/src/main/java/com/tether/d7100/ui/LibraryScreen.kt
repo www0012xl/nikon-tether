@@ -216,7 +216,10 @@ fun LibraryScreen(
                 Spacer(Modifier.width(12.dp))
                 GroupModeSegmented(
                     mode = groupMode,
-                    onChange = { groupMode = it },
+                    onChange = {
+                        if (it != groupMode) repo.note("图库分组切换为：" + if (it == GroupMode.MONTH) "按月" else "按日")
+                        groupMode = it
+                    },
                     modifier = Modifier.padding(bottom = 4.dp)
                 )
             }

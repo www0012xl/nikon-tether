@@ -180,6 +180,7 @@ fun LiveViewScreen(
 
     // ---- lifecycle: start the stream, follow the sensor, restore everything on leave
     DisposableEffect(Unit) {
+        repo.note("进入实时取景")
         repo.startLiveView()
         val act = activity
         val prev = act?.requestedOrientation
@@ -222,6 +223,7 @@ fun LiveViewScreen(
 
     fun toggleFullscreen() {
         val act = activity ?: return
+        repo.note(if (landscape) "实时取景：退出横屏全屏" else "实时取景：进入横屏全屏")
         runCatching {
             act.requestedOrientation =
                 if (landscape) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -456,7 +458,10 @@ fun LiveViewScreen(
                 CaptureModeSwitch(
                     videoMode = videoMode,
                     enabled = !recording.active && !recording.busy && !shooting,
-                    onChange = { videoMode = it }
+                    onChange = {
+                        if (it != videoMode) repo.note("取景模式切换为：" + if (it) "视频" else "照片")
+                        videoMode = it
+                    }
                 )
                 LiveAfButton(
                     focusing = live.focusing,
@@ -464,7 +469,10 @@ fun LiveViewScreen(
                     iconSize = 22.dp,
                     labelSize = 10.sp,
                     enabled = !shooting && !recording.active && !recording.busy,
-                    onClick = { repo.liveViewFocus() }
+                    onClick = {
+                        repo.note("实时取景：对焦")
+                        repo.liveViewFocus()
+                    }
                 )
                 if (videoMode) {
                     LiveRecordButton(
@@ -747,7 +755,10 @@ fun LiveViewScreen(
                         iconSize = 26.dp,
                         labelSize = 11.5.sp,
                         enabled = !shooting && !recording.active && !recording.busy,
-                        onClick = { repo.liveViewFocus() }
+                        onClick = {
+                        repo.note("实时取景：对焦")
+                        repo.liveViewFocus()
+                    }
                     )
                     if (videoMode) {
                         LiveRecordButton(

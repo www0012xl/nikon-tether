@@ -2,6 +2,12 @@ package com.tether.d7100.ui
 
 import android.hardware.usb.UsbDevice
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -11,6 +17,18 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,8 +48,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +62,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -54,17 +77,65 @@ import com.tether.d7100.camera.ConnectionState
 fun ConnectScreen(
     device: UsbDevice?,
     connection: ConnectionState,
-    logs: List<String>,
     onConnect: () -> Unit,
     onRescan: () -> Unit,
-    onDemo: () -> Unit = {}
+    onDemo: () -> Unit = {},
+    onOpenLogs: () -> Unit = {}
 ) {
-    var showLogs by remember { mutableStateOf(false) }
+    // Hidden entry: seven downward swipes in a row on the connect page open the operation log.
+    // No counter is shown; the page itself rubber-bands down like a pull-to-refresh gesture.
+    var downSwipeCount by remember { mutableIntStateOf(0) }
+    var lastDownSwipeAt by remember { mutableLongStateOf(0L) }
+    var pull by remember { mutableFloatStateOf(0f) }
+    var springJob by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Bg)
+            .pointerInput(Unit) {
+                val threshold = 64.dp.toPx()
+                val maxPull = 150.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    springJob?.cancel()
+                    var totalY = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        totalY += change.position.y - change.previousPosition.y
+                        // rubber band: only downward drags move the page, with growing resistance
+                        pull = if (totalY > 0f) {
+                            maxPull * (1f - exp(-totalY / (maxPull * 1.6f)))
+                        } else 0f
+                    }
+                    if (totalY > threshold) {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (now - lastDownSwipeAt > 2500L) downSwipeCount = 0
+                        lastDownSwipeAt = now
+                        downSwipeCount++
+                        if (downSwipeCount >= 7) {
+                            downSwipeCount = 0
+                            onOpenLogs()
+                        }
+                    }
+                    // release: spring back to rest like a normal pull-to-refresh rebound
+                    springJob = scope.launch {
+                        animate(
+                            initialValue = pull,
+                            targetValue = 0f,
+                            animationSpec = spring(dampingRatio = 0.55f, stiffness = 300f)
+                        ) { value, _ -> pull = value }
+                    }
+                }
+            }
+    ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .offset { IntOffset(0, pull.roundToInt()) }
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 26.dp),
@@ -164,38 +235,6 @@ fun ConnectScreen(
             )
         }
 
-        if (logs.isNotEmpty()) {
-            Spacer(Modifier.height(14.dp))
-            Text(
-                text = if (showLogs) "收起诊断日志" else "查看诊断日志 (${logs.size})",
-                fontSize = 13.sp,
-                color = Blue,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable { showLogs = !showLogs }
-                    .padding(8.dp)
-            )
-        }
-        if (showLogs) {
-            TetherCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
-                Column(
-                    Modifier
-                        .heightIn(max = 168.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    logs.takeLast(14).forEach { line ->
-                        Text(
-                            text = line,
-                            fontSize = 10.5.sp,
-                            color = Sub,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 15.sp
-                        )
-                    }
-                }
-            }
-        }
-
         Spacer(Modifier.weight(0.42f))
 
         Text(
@@ -206,6 +245,7 @@ fun ConnectScreen(
             textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(18.dp))
+    }
     }
 }
 
