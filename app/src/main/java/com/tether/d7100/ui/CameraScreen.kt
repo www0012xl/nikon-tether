@@ -598,17 +598,45 @@ fun CameraScreen(
                         modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
                     )
                 } else {
-                    Spacer(Modifier.height(13.dp))
+                    Spacer(Modifier.height(9.dp))
                     settings.chunked(2).forEachIndexed { rowIdx, pair ->
-                        if (rowIdx > 0) Spacer(Modifier.height(8.dp))
+                        if (rowIdx > 0) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(Hair)
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            pair.forEach { st ->
-                                SettingTile(st, Modifier.weight(1f))
+                            pair.forEachIndexed { colIdx, st ->
+                                if (colIdx > 0) {
+                                    Box(
+                                        Modifier
+                                            .width(1.dp)
+                                            .height(34.dp)
+                                            .background(Hair)
+                                    )
+                                }
+                                SettingCell(
+                                    label = st.label,
+                                    value = st.valueText,
+                                    first = colIdx == 0,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
-                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            if (pair.size == 1) {
+                                Box(
+                                    Modifier
+                                        .width(1.dp)
+                                        .height(34.dp)
+                                        .background(Hair)
+                                )
+                                Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -793,51 +821,37 @@ private fun StatCell(label: String, value: String, modifier: Modifier = Modifier
     }
 }
 
-/** Compact 2-column tile: small colored glyph, muted caption above a bold value. */
+/** One cell of the read-only settings grid: hairline-separated caption + bold value, no fill. */
 @Composable
-private fun SettingTile(st: CameraSetting, modifier: Modifier = Modifier) {
-    val (icon, tint) = settingGlyph(st.code)
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(15.dp))
-            .background(Field)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
+private fun SettingCell(
+    label: String,
+    value: String,
+    first: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(
+            start = if (first) 0.dp else 14.dp,
+            end = 14.dp,
+            top = 11.dp,
+            bottom = 11.dp
+        )
     ) {
-        Box(
-            modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(tint),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(15.dp)
-            )
-        }
-        Spacer(Modifier.width(9.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = st.label,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = Sub,
-                maxLines = 1
-            )
-            Spacer(Modifier.height(1.dp))
-            Text(
-                text = st.valueText,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Ink,
-                letterSpacing = (-0.2).sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Text(
+            text = label,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = Sub,
+            maxLines = 1
+        )
+        Spacer(Modifier.height(3.dp))
+        AnimatedValueText(
+            text = value,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Ink,
+            letterSpacing = (-0.3).sp
+        )
     }
 }
 
