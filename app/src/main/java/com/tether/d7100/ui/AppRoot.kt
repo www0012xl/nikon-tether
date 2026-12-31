@@ -152,7 +152,7 @@ fun AppRoot(repo: CameraRepository) {
                                 onDemoCycleLens = { repo.demoCycleLens() },
                                 onOpenLiveView = { liveOpen = true },
                                 settings = cameraSettings,
-                                onRefreshSettings = { repo.refreshCameraSettings() }
+                                onHomeVisible = { repo.setHomePollActive(it) }
                             )
 
                             TAB_LIBRARY -> LibraryScreen(

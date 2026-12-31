@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,6 +61,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -118,9 +121,15 @@ fun CameraScreen(
     onDemoCycleLens: () -> Unit = {},
     onOpenLiveView: () -> Unit = {},
     settings: List<CameraSetting> = emptyList(),
-    onRefreshSettings: () -> Unit = {},
+    onHomeVisible: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    // Polling of lens / flash / body-setting values only runs while this screen is visible and
+    // the app is in the foreground (no USB traffic in the background or on other tabs).
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { onHomeVisible(true) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { onHomeVisible(false) }
+    DisposableEffect(Unit) { onDispose { onHomeVisible(false) } }
+
     val battery = lens.battery
     val brandText = brand.trim().removeSuffix(" CORPORATION").removeSuffix(" Corporation").ifBlank { "—" }
     val modelText = model.trim().let { m ->
@@ -398,17 +407,6 @@ fun CameraScreen(
                         color = Ink,
                         letterSpacing = (-0.2).sp
                     )
-                    Spacer(Modifier.weight(1f))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(if (lens.hasLensData) Green else Sub.copy(alpha = 0.4f), size = 6.dp)
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (lens.hasLensData) "实时" else "等待数据",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Sub
-                        )
-                    }
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -487,17 +485,6 @@ fun CameraScreen(
                         color = Ink,
                         letterSpacing = (-0.2).sp
                     )
-                    Spacer(Modifier.weight(1f))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(if (lens.hasFlashData) Green else Sub.copy(alpha = 0.4f), size = 6.dp)
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (lens.hasFlashData) "实时" else "等待数据",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Sub
-                        )
-                    }
                 }
 
                 Spacer(Modifier.height(13.dp))
@@ -579,16 +566,6 @@ fun CameraScreen(
                         fontWeight = FontWeight.Medium,
                         color = Sub.copy(alpha = 0.8f)
                     )
-                    Spacer(Modifier.weight(1f))
-                    Pressable(onClick = onRefreshSettings, scaleDown = 0.9f) {
-                        Text(
-                            text = "刷新",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Blue,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                        )
-                    }
                 }
                 if (settings.isEmpty()) {
                     Text(
@@ -598,26 +575,36 @@ fun CameraScreen(
                         modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
                     )
                 } else {
-                    Spacer(Modifier.height(9.dp))
-                    settings.chunked(2).forEachIndexed { rowIdx, pair ->
+                    // Exposure card above already shows aperture / shutter / ISO / bias, so the
+                    // body-settings card only lists the remaining (non-duplicate) properties.
+                    val extra = settings.filterNot {
+                        it.code == Ptp.PROP_FNUMBER ||
+                            it.code == Ptp.PROP_EXPOSURE_TIME ||
+                            it.code == Ptp.PROP_EXPOSURE_INDEX ||
+                            it.code == Ptp.PROP_EXPOSURE_BIAS
+                    }.ifEmpty { settings }
+                    Spacer(Modifier.height(11.dp))
+                    extra.chunked(3).forEachIndexed { rowIdx, tri ->
                         if (rowIdx > 0) {
+                            Spacer(Modifier.height(2.dp))
                             Box(
                                 Modifier
                                     .fillMaxWidth()
                                     .height(1.dp)
                                     .background(Hair)
                             )
+                            Spacer(Modifier.height(2.dp))
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            pair.forEachIndexed { colIdx, st ->
+                            tri.forEachIndexed { colIdx, st ->
                                 if (colIdx > 0) {
                                     Box(
                                         Modifier
                                             .width(1.dp)
-                                            .height(34.dp)
+                                            .height(30.dp)
                                             .background(Hair)
                                     )
                                 }
@@ -625,18 +612,11 @@ fun CameraScreen(
                                     label = st.label,
                                     value = st.valueText,
                                     first = colIdx == 0,
+                                    compact = tri.size > 2,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
-                            if (pair.size == 1) {
-                                Box(
-                                    Modifier
-                                        .width(1.dp)
-                                        .height(34.dp)
-                                        .background(Hair)
-                                )
-                                Spacer(Modifier.weight(1f))
-                            }
+                            repeat(3 - tri.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -827,27 +807,28 @@ private fun SettingCell(
     label: String,
     value: String,
     first: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     Column(
         modifier = modifier.padding(
-            start = if (first) 0.dp else 14.dp,
-            end = 14.dp,
-            top = 11.dp,
-            bottom = 11.dp
+            start = if (first) 0.dp else if (compact) 12.dp else 14.dp,
+            end = if (compact) 8.dp else 14.dp,
+            top = if (compact) 10.dp else 11.dp,
+            bottom = if (compact) 10.dp else 11.dp
         )
     ) {
         Text(
             text = label,
-            fontSize = 11.5.sp,
+            fontSize = if (compact) 11.sp else 11.5.sp,
             fontWeight = FontWeight.Medium,
             color = Sub,
             maxLines = 1
         )
-        Spacer(Modifier.height(3.dp))
+        Spacer(Modifier.height(if (compact) 2.dp else 3.dp))
         AnimatedValueText(
             text = value,
-            fontSize = 16.sp,
+            fontSize = if (compact) 15.sp else 16.sp,
             fontWeight = FontWeight.SemiBold,
             color = Ink,
             letterSpacing = (-0.3).sp

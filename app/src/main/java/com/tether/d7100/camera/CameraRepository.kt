@@ -157,6 +157,8 @@ class CameraRepository(context: Context) {
     @Volatile private var captureBusy = false
     @Volatile private var cancelCurrent = false
     @Volatile private var demoMode = false
+    /** True only while the camera home tab is composed and the app is in the foreground. */
+    @Volatile private var homePollActive = false
     private var demoHandleSeq = 500
     private var demoLensIndex = 0
 
@@ -465,6 +467,9 @@ class CameraRepository(context: Context) {
     private suspend fun lensPollLoop() {
         while (true) {
             delay(700)
+            // Only poll while the camera home is actually on screen in the foreground: no PTP
+            // traffic while browsing the gallery, viewing live view, or when the app is hidden.
+            if (!homePollActive) continue
             val s = session ?: continue
             if (_connection.value !is ConnectionState.Connected) continue
             if (!propDescriptorsLoaded) continue
@@ -485,11 +490,20 @@ class CameraRepository(context: Context) {
         }
     }
 
+    private var pollRound = 0
+
     private fun pollLens(s: PtpSession): LensState {
         var st = _lens.value
+        val polled = HashMap<Int, Any>()
+        // Metering / focus mode change rarely: read them only every 5th round (~3.5 s) to keep
+        // the 700 ms poll nearly as cheap as before.
+        val readSlow = pollRound % 5 == 0
+        pollRound++
         for ((code, type) in propTypes) {
+            if (!readSlow && (code == Ptp.PROP_METERING_MODE || code == Ptp.PROP_FOCUS_MODE)) continue
             val v = runCatching { s.getDevicePropValue(code, type) }.getOrNull() ?: continue
             val num = v as? Number
+            if (num != null) polled[code] = num
             st = when (code) {
                 // D7100 reports 0x5008 in 0.01 mm units (18 mm -> 1800); internal unit is mm
                 Ptp.PROP_FOCAL_LENGTH -> st.copy(focalLengthMm = num?.toDouble()?.div(100.0))
@@ -503,7 +517,28 @@ class CameraRepository(context: Context) {
                 else -> st
             }
         }
+        // The body-settings list shares the same round-trips: refresh its values in place, and
+        // only emit a new list when something actually changed (no extra PTP traffic).
+        if (polled.isNotEmpty()) syncSettingValues(polled)
         return st
+    }
+
+    private fun syncSettingValues(polled: Map<Int, Any>) {
+        val cur = _cameraSettings.value
+        if (cur.isEmpty()) return
+        var changed = false
+        val next = cur.map { st ->
+            val v = polled[st.code] ?: return@map st
+            val def = SETTING_DEFS.firstOrNull { it.code == st.code } ?: return@map st
+            if (sameNumber(st.rawValue, v)) return@map st
+            changed = true
+            st.copy(
+                valueText = formatSettingValue(def.format, v),
+                rawValue = v,
+                options = st.options.map { it.copy(selected = sameNumber(it.value, v)) }
+            )
+        }
+        if (changed) _cameraSettings.value = next
     }
 
     // ------------------------------------------------------------------ camera settings (PTP properties)
@@ -541,6 +576,15 @@ class CameraRepository(context: Context) {
             if (heavyIo) waitForHeavyIo()
             loadCameraSettingsInternal()
         }
+    }
+
+    /**
+     * Gates the 700 ms lens/settings poll to when the camera home is on screen in the foreground,
+     * so there is no USB traffic while browsing the gallery, filming in live view, or in the
+     * background. The body-settings values ride on the same round-trips as the lens parameters.
+     */
+    fun setHomePollActive(active: Boolean) {
+        homePollActive = active
     }
 
     /**
@@ -2727,6 +2771,8 @@ class CameraRepository(context: Context) {
             Ptp.PROP_EXPOSURE_INDEX,
             Ptp.PROP_EXPOSURE_BIAS,
             Ptp.PROP_EXPOSURE_PROGRAM,
+            Ptp.PROP_METERING_MODE,
+            Ptp.PROP_FOCUS_MODE,
             Ptp.PROP_BATTERY_LEVEL,
             Ptp.PROP_FLASH_MODE
         )
