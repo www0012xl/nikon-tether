@@ -637,7 +637,7 @@ class CameraRepository(context: Context) {
         }
         _cameraSettings.value = out
         log("机身设置：读取到 ${out.size} 项：" + out.joinToString("，") {
-            "${it.label}=${it.valueText}${if (settingDescs[it.code]?.writable == true) "[rw]" else "[ro]"}"
+            "${it.label}=${it.valueText}${if (settingDescs[it.code]?.writable == true) "[rw]" else "[ro]"}(${it.options.size}档)"
         })
     }
 
@@ -2662,10 +2662,13 @@ class CameraRepository(context: Context) {
      * refuses the direct read.
      */
     private suspend fun readMovieProhibit(s: PtpSession): Long? {
-        val direct = runCatching { s.getDevicePropValue(Ptp.PROP_NIKON_MOVIE_PROHIBIT, Ptp.DT_UINT32) }.getOrNull()
-        (direct as? Number)?.let { return it.toLong() }
+        // descriptor first: it carries the body's own data type and (now correctly parsed) value
         val desc = runCatching { s.getDevicePropDesc(Ptp.PROP_NIKON_MOVIE_PROHIBIT) }.getOrNull()
-        return (desc?.currentValue as? Number)?.toLong()
+        if (desc != null && desc.dataType != 0) {
+            (desc.currentValue as? Number)?.let { return it.toLong() }
+        }
+        val direct = runCatching { s.getDevicePropValue(Ptp.PROP_NIKON_MOVIE_PROHIBIT, Ptp.DT_UINT32) }.getOrNull()
+        return (direct as? Number)?.toLong()
     }
 
     // ------------------------------------------------------------------ phone-clock capture times
@@ -3427,7 +3430,17 @@ private fun PtpPropDesc.toSetting(def: SettingDef): CameraSetting {
                 (list + cur).sortedBy { (it as? Number)?.toDouble() ?: 0.0 }
             } else list
         }
-        else -> emptyList()
+        else -> {
+            // descriptor carried no form at all (some bodies): fall back to the standard
+            // photographic ladder so the parameter boxes still offer choices
+            val series = standardSeries(def.format)
+            if (series.isEmpty()) emptyList()
+            else {
+                val list = series.map { it as Any }.toMutableList()
+                if (cur != null && list.none { sameNumber(it, cur) }) list.add(cur)
+                list.sortedBy { (it as? Number)?.toDouble() ?: 0.0 }
+            }
+        }
     }
 
     val opts = rawValues.map { v ->

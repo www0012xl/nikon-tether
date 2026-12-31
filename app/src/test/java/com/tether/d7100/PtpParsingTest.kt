@@ -4,6 +4,7 @@ import com.tether.d7100.ptp.Ptp
 import com.tether.d7100.ptp.PtpContainer
 import com.tether.d7100.ptp.PtpPacket
 import com.tether.d7100.ptp.PtpReader
+import com.tether.d7100.ptp.PtpSession
 import com.tether.d7100.util.Fmt
 import com.tether.d7100.util.RawPreview
 import java.nio.ByteBuffer
@@ -127,5 +128,48 @@ class PtpParsingTest {
         assertEquals("2026-12-30 09:08:07", Fmt.ptpDate("20261230T090807"))
         assertEquals("2.8", Fmt.trimNumber(2.8, 1))
         assertEquals("50", Fmt.trimNumber(50.0, 1))
+    }
+
+    // ---- GetDevicePropDesc dataset (PropertyCode, DataType, GetSet, FactoryDefault, Current, FormFlag, form)
+
+    private fun le16(v: Int) = byteArrayOf((v and 0xFF).toByte(), ((v shr 8) and 0xFF).toByte())
+    private fun le32(v: Long) = byteArrayOf(
+        (v and 0xFF).toByte(), ((v shr 8) and 0xFF).toByte(),
+        ((v shr 16) and 0xFF).toByte(), ((v shr 24) and 0xFF).toByte()
+    )
+
+    @Test
+    fun propDescEnumReadsCurrentValueAndChoices() {
+        // 0x500D ExposureTime: UINT32, rw, factory 400, current 40 (1/250 s), enum [40, 50, 80]
+        val payload = le16(0x500D) + le16(0x0006) + byteArrayOf(0) +
+            le32(400) + le32(40) + byteArrayOf(2) + le16(3) + le32(40) + le32(50) + le32(80)
+        val d = PtpSession.parsePropDesc(payload)!!
+        assertEquals(0x500D, d.code)
+        assertEquals(0x0006, d.dataType)
+        assertEquals(true, d.writable)
+        assertEquals(40L, (d.currentValue as Number).toLong())
+        assertEquals(listOf(40L, 50L, 80L), d.enumValues?.map { (it as Number).toLong() })
+    }
+
+    @Test
+    fun propDescRangeSkipsFactoryDefault() {
+        // 0x5007 FNumber: UINT16, rw, factory 560, current 350, range 0..2200 step 50
+        val payload = le16(0x5007) + le16(0x0004) + byteArrayOf(0) +
+            le16(560) + le16(350) + byteArrayOf(1) + le16(0) + le16(2200) + le16(50)
+        val d = PtpSession.parsePropDesc(payload)!!
+        assertEquals(350, d.currentValue)
+        assertEquals(0, d.minValue)
+        assertEquals(2200, d.maxValue)
+        assertEquals(50, d.stepValue)
+    }
+
+    @Test
+    fun PropMovieProhibitDescYieldsOpticalValue() {
+        // 0xD0A4 MovieRecProhibitCondition: UINT32, ro, value 0x2000 (bit 13 = photo lever)
+        val payload = le16(0xD0A4) + le16(0x0006) + byteArrayOf(1) +
+            le32(0) + le32(0x2000) + byteArrayOf(0)
+        val d = PtpSession.parsePropDesc(payload)!!
+        assertEquals(0x2000L, (d.currentValue as Number).toLong())
+        assertEquals(false, d.writable)
     }
 }

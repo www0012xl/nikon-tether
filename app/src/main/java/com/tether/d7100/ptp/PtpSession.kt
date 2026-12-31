@@ -401,30 +401,62 @@ class PtpSession(private val transport: PtpUsbTransport) {
             command(Ptp.OP_GET_DEVICE_PROP_DESC, intArrayOf(code), timeoutMs)
         }
         if (r.code != Ptp.RC_OK || r.payload == null) return null
-        val rd = PtpReader(r.payload)
-        val propCode = rd.u16()
-        val dataType = rd.u16()
-        val getSet = rd.u8()
-        val value = readTypedValue(rd, dataType)
-        val formFlag = rd.u8()
-        var enums: List<Any?>? = null
-        var minV: Any? = null
-        var maxV: Any? = null
-        var stepV: Any? = null
-        when (formFlag) {
-            1 -> {
-                minV = readTypedValue(rd, dataType)
-                maxV = readTypedValue(rd, dataType)
-                stepV = readTypedValue(rd, dataType)
+        return parsePropDesc(r.payload)
+    }
+
+    companion object {
+        /**
+         * PTP GetDevicePropDesc dataset (PIMA 15740 §10.5.2):
+         *   PropertyCode u16, DataType u16, GetSet u8,
+         *   FactoryDefaultValue <dataType>, CurrentValue <dataType>,
+         *   FormFlag u8, form (0 = none, 1 = range min/max/step, 2 = enumeration u16 count + values).
+         *
+         * BUGFIX: earlier releases read only ONE value and treated the first byte of CurrentValue as
+         * FormFlag — every descriptor got a bogus current value and no options/range at all, so all
+         * live view parameter boxes were dead (no options → not interactive) and MovieRecProhibit
+         * Condition came back as nonsense (photo/movie lever never detected).
+         */
+        fun parsePropDesc(payload: ByteArray): PtpPropDesc? {
+            val rd = PtpReader(payload)
+            val propCode = rd.u16()
+            val dataType = rd.u16()
+            val getSet = rd.u8()
+            readTypedValue(rd, dataType) // FactoryDefaultValue (unused)
+            val value = readTypedValue(rd, dataType) // CurrentValue
+            val formFlag = rd.u8()
+            var enums: List<Any?>? = null
+            var minV: Any? = null
+            var maxV: Any? = null
+            var stepV: Any? = null
+            when (formFlag) {
+                1 -> {
+                    minV = readTypedValue(rd, dataType)
+                    maxV = readTypedValue(rd, dataType)
+                    stepV = readTypedValue(rd, dataType)
+                }
+                2 -> {
+                    val n = rd.u16().coerceIn(0, 512)
+                    val list = ArrayList<Any?>(n)
+                    repeat(n) { list.add(readTypedValue(rd, dataType)) }
+                    enums = list
+                }
             }
-            2 -> {
-                val n = rd.u16().coerceIn(0, 512)
-                val list = ArrayList<Any?>(n)
-                repeat(n) { list.add(readTypedValue(rd, dataType)) }
-                enums = list
-            }
+            if (dataType == 0) return null
+            return PtpPropDesc(propCode, dataType, getSet, value, formFlag, enums, minV, maxV, stepV)
         }
-        return PtpPropDesc(propCode, dataType, getSet, value, formFlag, enums, minV, maxV, stepV)
+
+        internal fun readTypedValue(rd: PtpReader, dataType: Int): Any? = when (dataType) {
+            Ptp.DT_INT8 -> rd.i8()
+            Ptp.DT_UINT8 -> rd.u8()
+            Ptp.DT_INT16 -> rd.i16()
+            Ptp.DT_UINT16 -> rd.u16()
+            Ptp.DT_INT32 -> rd.i32()
+            Ptp.DT_UINT32 -> rd.u32()
+            Ptp.DT_INT64 -> rd.u64()
+            Ptp.DT_UINT64 -> rd.u64()
+            Ptp.DT_STRING -> rd.string()
+            else -> null
+        }
     }
 
     /**
@@ -444,18 +476,6 @@ class PtpSession(private val transport: PtpUsbTransport) {
         return readTypedValue(PtpReader(r.payload), dataType)
     }
 
-    private fun readTypedValue(rd: PtpReader, dataType: Int): Any? = when (dataType) {
-        Ptp.DT_INT8 -> rd.i8()
-        Ptp.DT_UINT8 -> rd.u8()
-        Ptp.DT_INT16 -> rd.i16()
-        Ptp.DT_UINT16 -> rd.u16()
-        Ptp.DT_INT32 -> rd.i32()
-        Ptp.DT_UINT32 -> rd.u32()
-        Ptp.DT_INT64 -> rd.u64()
-        Ptp.DT_UINT64 -> rd.u64()
-        Ptp.DT_STRING -> rd.string()
-        else -> null
-    }
 
     /**
      * SetDevicePropValue (0x1016): command container (param = property code) followed by a data-out
