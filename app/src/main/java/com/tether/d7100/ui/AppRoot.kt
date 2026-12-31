@@ -259,10 +259,8 @@ fun AppRoot(repo: CameraRepository) {
             )
         }
 
-        // ---- unified operation log sheet (top-most overlay)
-        if (logsOpen) {
-            LogSheet(logs = logs, onClose = { logsOpen = false })
-        }
+        // ---- unified operation log sheet (top-most overlay, animated up from the bottom)
+        LogSheet(visible = logsOpen, logs = logs, onClose = { logsOpen = false })
     }
 }
 

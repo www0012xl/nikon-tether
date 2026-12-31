@@ -1,6 +1,8 @@
 package com.tether.d7100.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -55,6 +57,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -130,6 +133,9 @@ fun CameraScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_START) { onHomeVisible(true) }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { onHomeVisible(false) }
     DisposableEffect(Unit) { onDispose { onHomeVisible(false) } }
+    // triple tap (within 0.7 s between taps) on the "connected" pill opens the operation log
+    var logTapCount by remember { mutableIntStateOf(0) }
+    var logTapAt by remember { mutableLongStateOf(0L) }
 
     val battery = lens.battery
     val brandText = brand.trim().removeSuffix(" CORPORATION").removeSuffix(" Corporation").ifBlank { "—" }
@@ -173,8 +179,20 @@ fun CameraScreen(
                     letterSpacing = (-0.7).sp,
                     modifier = Modifier.weight(1f)
                 )
-                // tapping the "connected" pill opens the unified operation log
-                Pressable(onClick = onOpenLogs, scaleDown = 0.92f) {
+                // triple-tapping the "connected" pill opens the unified operation log
+                Pressable(
+                    onClick = {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (now - logTapAt > 700L) logTapCount = 0
+                        logTapAt = now
+                        logTapCount++
+                        if (logTapCount >= 3) {
+                            logTapCount = 0
+                            onOpenLogs()
+                        }
+                    },
+                    scaleDown = 0.92f
+                ) {
                     Row(
                         modifier = Modifier
                             .background(Green.copy(alpha = 0.12f), RoundedCornerShape(50))
@@ -1054,6 +1072,11 @@ private fun CameraStage3D(
 ) {
     var toastVisible by remember { mutableStateOf(false) }
     var toastText by remember { mutableStateOf("") }
+    // entrance: the model fades in while scaling up and rising from below (once per appearance)
+    val stageEnter = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        stageEnter.animateTo(1f, tween(durationMillis = 780, easing = FastOutSlowInEasing))
+    }
     // rememberSaveable so simply returning to the tab does not replay the "lens changed" toast
     var lastSeenGeneration by rememberSaveable { mutableIntStateOf(lensGeneration) }
     LaunchedEffect(lensGeneration, lensSpec?.id) {
@@ -1073,7 +1096,16 @@ private fun CameraStage3D(
             lensSpec = lensSpec,
             lensGeneration = lensGeneration,
             onTouchActive = onTouchActive,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = stageEnter.value
+                    alpha = p
+                    val sc = 0.82f + 0.18f * p
+                    scaleX = sc
+                    scaleY = sc
+                    translationY = (1f - p) * 46.dp.toPx()
+                }
         )
 
         // debug: cycle between the two modelled lenses and the body cap

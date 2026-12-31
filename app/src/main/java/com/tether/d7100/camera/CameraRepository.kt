@@ -2022,6 +2022,9 @@ class CameraRepository(context: Context) {
                             if (bmp != null) {
                                 frameBufs[frameSlot] = bmp
                                 count++
+                                // record the body's live-view JPEG size once (the frame size is
+                                // fixed by the camera firmware, 0x9203 takes no parameter)
+                                if (count == 1) log("实时取景首帧：${bmp.width}×${bmp.height} JPEG ${jpeg.size} 字节")
                                 val cur = _liveView.value
                                 val publishStats = lastStatsAt == 0L || now - lastStatsAt >= 500L
                                 if (publishStats) lastStatsAt = now

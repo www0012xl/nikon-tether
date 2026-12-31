@@ -1,5 +1,12 @@
 package com.tether.d7100.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -49,6 +56,7 @@ import androidx.compose.ui.unit.sp
  */
 @Composable
 fun LogSheet(
+    visible: Boolean,
     logs: List<String>,
     onClose: () -> Unit
 ) {
@@ -62,32 +70,50 @@ fun LogSheet(
     }
 
     Box(Modifier.fillMaxSize()) {
-        // scrim: tap anywhere outside the sheet to close
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color_Scrim)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onClose
-                )
-        )
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .fillMaxHeight(0.78f)
-                .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
-                .background(Card)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {}
-                )
-                .navigationBarsPadding()
-                .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp)
+        // scrim fades in/out behind the sheet; tap it to close
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(200))
         ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color_Scrim)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onClose
+                    )
+            )
+        }
+        // the sheet slides up from the bottom when it appears and slides back down on close
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(
+                animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing),
+                initialOffsetY = { it }
+            ) + fadeIn(tween(140)),
+            exit = slideOutVertically(
+                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                targetOffsetY = { it }
+            ),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.78f)
+                    .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
+                    .background(Card)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .navigationBarsPadding()
+                    .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp)
+            ) {
             Box(
                 Modifier
                     .align(Alignment.CenterHorizontally)
@@ -207,6 +233,7 @@ fun LogSheet(
                     fontSize = 11.sp,
                     color = Sub.copy(alpha = 0.8f)
                 )
+            }
             }
         }
     }
