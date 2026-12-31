@@ -1,5 +1,6 @@
 package com.tether.d7100.ui
 
+import com.tether.d7100.util.GlDiag
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,6 +73,11 @@ private const val TAB_TRANSFERS = 2
 
 @Composable
 fun AppRoot(repo: CameraRepository) {
+    // GL session lifecycle events from the 3D stage go into the same in-app operation log
+    DisposableEffect(repo) {
+        GlDiag.log = { repo.note(it) }
+        onDispose { if (GlDiag.log != null) GlDiag.log = null }
+    }
     val device by repo.device.collectAsStateWithLifecycle()
     val connection by repo.connection.collectAsStateWithLifecycle()
     val lens by repo.lens.collectAsStateWithLifecycle()
@@ -237,6 +244,7 @@ fun AppRoot(repo: CameraRepository) {
                 repo = repo,
                 lens = lens,
                 onClose = {
+                    repo.note("退出实时取景")
                     repo.stopLiveView()
                     liveOpen = false
                 }

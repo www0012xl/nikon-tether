@@ -1,5 +1,8 @@
 package com.tether.d7100.ui
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.tether.d7100.util.GlDiag
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.BitmapFactory
@@ -329,11 +332,19 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
         surfaceTextureListener = this
     }
 
-    /** Safe from any thread; renders one frame on the current GL thread. */
+    /**
+     * Safe from any thread; renders one frame on the current GL thread. If the GL session was
+     * torn down (surface recreated during an orientation change etc.) but a SurfaceTexture is
+     * available again, a fresh session is started so the 3D view can never stay blank.
+     */
     fun requestRender() {
-        val s = session ?: return
+        val s = session
+        if (s == null || !s.alive) {
+            val st = surfaceTexture
+            if (isAvailable && st != null) startSession(st, width, height)
+            return
+        }
         val h = s.handler ?: return
-        if (!s.alive) return
         s.dirty = true
         h.post { if (s.alive) render(s) }
     }
@@ -345,6 +356,11 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        GlDiag.log?.invoke("GL surface 创建 ${width}x${height}")
+        startSession(surface, width, height)
+    }
+
+    private fun startSession(surface: SurfaceTexture, width: Int, height: Int) {
         stopSession()
         val s = GlSession()
         val t = HandlerThread("TetherGL")
@@ -377,6 +393,7 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        GlDiag.log?.invoke("GL surface 销毁（当前${if (GlDiag.active) "已激活，${GlDiag.frames} 帧" else "未激活"}）")
         stopSession()
         return true
     }
@@ -417,11 +434,21 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
                 destroyEgl(s)
                 return
             }
+            GlDiag.width = width
+            GlDiag.height = height
+            GlDiag.frames = 0
+            GlDiag.sessions++
+            GlDiag.active = true
+            GlDiag.lastError = null
+            GlDiag.log?.invoke("GL 上下文就绪 ${width}x${height}（第 ${GlDiag.sessions} 个会话）")
             renderer?.onSurfaceCreated(null, null)
             renderer?.onSurfaceChanged(null, width, height)
             s.dirty = true
             render(s)
         } catch (t: Throwable) {
+            GlDiag.failures++
+            GlDiag.lastError = "init:${t.message}"
+            GlDiag.log?.invoke("GL 初始化失败：${t.message}")
             android.util.Log.w("Tether", "GL init failed: ${t.message}")
         }
     }
@@ -433,7 +460,14 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
             EGL14.eglMakeCurrent(s.display, s.surface, s.surface, s.context)
             renderer?.onDrawFrame(null)
             EGL14.eglSwapBuffers(s.display, s.surface)
+            GlDiag.frames++
+            if (GlDiag.frames == 1) {
+                GlDiag.log?.invoke("GL 首帧已绘制 ${GlDiag.width}x${GlDiag.height}")
+            }
         } catch (t: Throwable) {
+            GlDiag.failures++
+            GlDiag.lastError = "frame:${t.message}"
+            GlDiag.log?.invoke("GL 绘制失败：${t.message}")
             android.util.Log.w("Tether", "GL frame failed: ${t.message}")
         }
     }
@@ -442,6 +476,10 @@ class GlTextureView(context: Context) : TextureView(context), TextureView.Surfac
         val s = session ?: return
         session = null
         s.alive = false
+        if (GlDiag.active) {
+            GlDiag.active = false
+            GlDiag.log?.invoke("GL 渲染会话关闭（本会话共绘制 ${GlDiag.frames} 帧）")
+        }
         val h = s.handler
         h?.post { destroyEgl(s) }
         s.thread?.quitSafely()
@@ -1197,6 +1235,8 @@ fun Camera3DView(
         glView.onResume()
         onDispose { glView.onPause() }
     }
+    // returning from another screen / rotation: make sure the stage is still drawing
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { glView.requestRender() }
 
     // entrance animation: drive the renderer's model transform frame by frame (easeOutCubic)
     LaunchedEffect(Unit) {

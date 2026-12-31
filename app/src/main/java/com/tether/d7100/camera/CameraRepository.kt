@@ -38,6 +38,7 @@ import com.tether.d7100.ptp.PtpUsbTransport
 import com.tether.d7100.util.ExifLite
 import com.tether.d7100.util.FilterSpec
 import com.tether.d7100.util.Fmt
+import com.tether.d7100.util.GlDiag
 import com.tether.d7100.util.LiveViewFrames
 import com.tether.d7100.util.PhotoFilters
 import com.tether.d7100.util.RawPreview
@@ -2934,6 +2935,7 @@ class CameraRepository(context: Context) {
             append(" sess=").append(if (session?.sessionOpen == true) 1 else 0)
             append(" props=").append(propTypes.size)
             append(" poll=").append(if (homePollActive) 1 else 0)
+            append(" gl=").append(GlDiag.describe())
             append(" lens=").append(l.focalText ?: "-").append("mm/")
                 .append(l.apertureText ?: "-").append("/")
                 .append(l.shutterText ?: "-").append("/ISO")

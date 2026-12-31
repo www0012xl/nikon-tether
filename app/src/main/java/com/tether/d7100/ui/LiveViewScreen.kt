@@ -1,5 +1,6 @@
 package com.tether.d7100.ui
 
+import com.tether.d7100.util.GlDiag
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.fadeOut
@@ -215,6 +216,7 @@ fun LiveViewScreen(
 
     // ---- lifecycle: start the stream, follow the sensor, restore everything on leave
     DisposableEffect(Unit) {
+        GlDiag.log = { repo.note(it) }
         repo.note("进入实时取景")
         repo.startLiveView()
         val act = activity
@@ -223,6 +225,7 @@ fun LiveViewScreen(
             runCatching { act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR }
         }
         onDispose {
+            repo.note("离开实时取景页面")
             repo.stopLiveView()
             if (act != null) {
                 runCatching {
