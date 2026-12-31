@@ -38,6 +38,8 @@ import com.tether.d7100.ptp.PtpUsbTransport
 import com.tether.d7100.util.ExifLite
 import com.tether.d7100.util.FilterSpec
 import com.tether.d7100.util.Fmt
+import com.tether.d7100.util.PhotoFrames
+import com.tether.d7100.util.FrameSpec
 import com.tether.d7100.util.LiveViewFrames
 import com.tether.d7100.util.PhotoFilters
 import com.tether.d7100.util.RawPreview
@@ -1301,6 +1303,49 @@ class CameraRepository(context: Context) {
             }
             recordSaved(bytes.size.toLong())
             log("已保存滤镜版 ${target.relativePath}/${target.displayName}（质量 $q）")
+            target.displayName
+        }
+    }
+
+    /**
+     * Renders the current photo into the chosen frame-watermark layout (blurred backdrop or an
+     * info bar with editable brand / model / parameters / date) and saves it to the gallery as
+     * `<name>_frame.jpg`. The camera card is never touched.
+     */
+    suspend fun exportFramedCopy(obj: CameraObject, spec: FrameSpec): String {
+        val srcIb = fullMemory.get(obj.handle) ?: loadFullPreview(obj) {}
+            ?: throw IOException("原图还没准备好，请稍后再试")
+        val src = srcIb.asAndroidBitmap()
+        return withContext(Dispatchers.IO) {
+            val framed = PhotoFrames.render(src, spec)
+            val outW = framed.width
+            val outH = framed.height
+            val out = java.io.ByteArrayOutputStream()
+            framed.compress(Bitmap.CompressFormat.JPEG, 94, out)
+            framed.recycle()
+            val bytes = out.toByteArray()
+            val base = obj.filename.substringBeforeLast('.').ifBlank { "IMG_${obj.handle}" }
+            val name = "${base}_frame.jpg"
+            val saverObj = CameraObject(
+                handle = obj.handle,
+                filename = name,
+                formatCode = Ptp.OFC_EXIF_JPEG,
+                size = bytes.size.toLong(),
+                width = outW,
+                height = outH,
+                captureDate = obj.captureDate,
+                kind = ObjectKind.JPEG
+            )
+            val target = MediaSaver.create(appContext, saverObj)
+            try {
+                target.stream.write(bytes)
+                MediaSaver.finalize(appContext, target)
+            } catch (e: Exception) {
+                MediaSaver.delete(appContext, target)
+                throw e
+            }
+            recordSaved(bytes.size.toLong())
+            log("已保存边框水印版 ${target.relativePath}/${target.displayName}（${spec.style.label} · ${spec.brand} ${spec.model}）")
             target.displayName
         }
     }
