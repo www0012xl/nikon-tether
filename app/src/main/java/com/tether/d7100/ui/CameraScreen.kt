@@ -126,6 +126,8 @@ fun CameraScreen(
     settings: List<CameraSetting> = emptyList(),
     onHomeVisible: (Boolean) -> Unit = {},
     onOpenLogs: () -> Unit = {},
+    playStageIntro: Boolean = true,
+    onStageIntroPlayed: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Polling of lens / flash / body-setting values only runs while this screen is visible and
@@ -307,6 +309,8 @@ fun CameraScreen(
                     showDemoCycle = BuildConfig.DEBUG && model.contains("演示"),
                     onCycleLens = onDemoCycleLens,
                     onTouchActive = { stageTouching = it },
+                    playEntrance = playStageIntro,
+                    onEntranceFinished = onStageIntroPlayed,
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1.72f)
@@ -903,7 +907,8 @@ private fun ApertureDial(
         label = "apertureDial"
     )
     val open by animateFloatAsState(
-        targetValue = if (hasValue) 1f - target else 0.62f,
+        // no lens / body cap: the iris closes completely
+        targetValue = if (hasValue) 1f - target else 0f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 190f),
         label = "apertureIris"
     )
@@ -975,7 +980,8 @@ private fun ApertureDial(
             val irisR = 31.dp.toPx()
             val blades = 7
             val step = 360f / blades
-            val apothem = irisR * (0.10f + 0.74f * open)
+            // closed shutter when there is no lens: blades meet at the centre (apothem 0)
+            val apothem = if (hasValue) irisR * (0.10f + 0.74f * open) else 0f
             val irisClip = Path().apply { addOval(androidx.compose.ui.geometry.Rect(center, irisR)) }
             clipPath(irisClip) {
                 drawCircle(color = Color(0xFFB7BBC3), radius = irisR, center = center)
@@ -1008,7 +1014,8 @@ private fun ApertureDial(
                         )
                     }
                 }
-                // the open hole shows the card through the blades
+                // the open hole shows the card through the blades (skip when fully closed)
+                if (apothem > 0.4f) {
                 val hole = Path().apply {
                     val vertexR = apothem / cos(Math.PI / blades).toFloat()
                     for (k in 0 until blades) {
@@ -1025,6 +1032,7 @@ private fun ApertureDial(
                     color = Color(0xFF8B909A).copy(alpha = 0.85f),
                     style = Stroke(width = 1.dp.toPx())
                 )
+                }
             }
             drawCircle(
                 color = Color(0xFFC7CBD3),
@@ -1068,6 +1076,8 @@ private fun CameraStage3D(
     showDemoCycle: Boolean,
     onCycleLens: () -> Unit,
     onTouchActive: (Boolean) -> Unit,
+    playEntrance: Boolean = false,
+    onEntranceFinished: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var toastVisible by remember { mutableStateOf(false) }
@@ -1091,7 +1101,8 @@ private fun CameraStage3D(
             lensSpec = lensSpec,
             lensGeneration = lensGeneration,
             onTouchActive = onTouchActive,
-            playEntrance = true,
+            playEntrance = playEntrance,
+            onEntranceFinished = onEntranceFinished,
             modifier = Modifier.fillMaxSize()
         )
 

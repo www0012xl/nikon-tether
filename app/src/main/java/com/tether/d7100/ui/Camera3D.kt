@@ -1002,7 +1002,8 @@ fun Camera3DView(
     lensGeneration: Int,
     modifier: Modifier = Modifier,
     onTouchActive: (Boolean) -> Unit = {},
-    playEntrance: Boolean = false
+    playEntrance: Boolean = false,
+    onEntranceFinished: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val renderer = remember { Camera3DRenderer(context) }
@@ -1025,7 +1026,11 @@ fun Camera3DView(
 
     // entrance animation: drive the renderer's model transform frame by frame (easeOutCubic)
     LaunchedEffect(Unit) {
-        if (!playEntrance) return@LaunchedEffect
+        if (!playEntrance) {
+            renderer.entrance = 1f
+            onEntranceFinished()
+            return@LaunchedEffect
+        }
         renderer.entrance = 0f
         renderer.requestRender?.invoke()
         val start = android.os.SystemClock.uptimeMillis()
@@ -1039,6 +1044,7 @@ fun Camera3DView(
         }
         renderer.entrance = 1f
         renderer.requestRender?.invoke()
+        onEntranceFinished()
     }
 
     var appliedGeneration by remember { mutableIntStateOf(-1) }

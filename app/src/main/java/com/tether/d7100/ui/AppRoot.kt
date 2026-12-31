@@ -90,6 +90,9 @@ fun AppRoot(repo: CameraRepository) {
     var sheetGroups by remember { mutableStateOf<List<ShotGroup>>(emptyList()) }
     var liveOpen by remember { mutableStateOf(false) }
     var logsOpen by remember { mutableStateOf(false) }
+    // the 3D stage entrance animation plays once right after connecting; switching tabs
+    // (gallery -> camera) must not replay it, otherwise the GL view looks black for a moment
+    var stageIntroPlayed by remember { mutableStateOf(false) }
 
     val connected = connection is ConnectionState.Connected
     val model = (connection as? ConnectionState.Connected)?.model ?: "Nikon D7100"
@@ -100,6 +103,7 @@ fun AppRoot(repo: CameraRepository) {
             viewer = null
             saveRequest = null
             liveOpen = false
+            stageIntroPlayed = false
         }
     }
 
@@ -158,7 +162,9 @@ fun AppRoot(repo: CameraRepository) {
                                 onOpenLiveView = { liveOpen = true },
                                 settings = cameraSettings,
                                 onHomeVisible = { repo.setHomePollActive(it) },
-                                onOpenLogs = { logsOpen = true }
+                                onOpenLogs = { logsOpen = true },
+                                playStageIntro = !stageIntroPlayed,
+                                onStageIntroPlayed = { stageIntroPlayed = true }
                             )
 
                             TAB_LIBRARY -> LibraryScreen(
