@@ -44,18 +44,29 @@ fun groupObjects(objects: List<CameraObject>): List<ShotGroup> {
     }
 
     val map = LinkedHashMap<String, Holder>()
-    // a file can only ever belong to one shot: guard against a handle appearing twice
-    for (obj in objects.distinctBy { it.handle }) {
+    fun put(obj: CameraObject) {
         val base = obj.filename.substringBeforeLast('.').ifBlank { obj.filename }
-        val key = base.lowercase()
-        val h = map.getOrPut(key) { Holder(base) }
+        var key = base.lowercase()
+        var h = map.getOrPut(key) { Holder(base) }
+        val taken = when (obj.kind) {
+            ObjectKind.JPEG -> h.jpg != null
+            ObjectKind.RAW -> h.raw != null
+            ObjectKind.VIDEO -> h.video != null
+            ObjectKind.OTHER -> h.other != null
+        }
+        if (taken) {
+            key = key + "#" + obj.handle
+            h = map.getOrPut(key) { Holder(base) }
+        }
         when (obj.kind) {
-            ObjectKind.JPEG -> if (h.jpg == null) h.jpg = obj
-            ObjectKind.RAW -> if (h.raw == null) h.raw = obj
-            ObjectKind.VIDEO -> if (h.video == null) h.video = obj
-            ObjectKind.OTHER -> if (h.other == null) h.other = obj
+            ObjectKind.JPEG -> h.jpg = h.jpg ?: obj
+            ObjectKind.RAW -> h.raw = h.raw ?: obj
+            ObjectKind.VIDEO -> h.video = h.video ?: obj
+            ObjectKind.OTHER -> h.other = h.other ?: obj
         }
     }
+    // a file can only ever belong to one shot: guard against a handle appearing twice
+    for (obj in objects.distinctBy { it.handle }) put(obj)
     // newest shot first: sort by the parsed capture time (any PTP date layout, with the
     // modification date as fallback), then by object handle for shots without a usable date
     fun timeKey(g: ShotGroup): Long =
@@ -130,10 +141,42 @@ data class CameraObject(
     val dateRaw: String get() = captureDate.takeIf { PhotoDates.day(it) != null } ?: modDate
 }
 
+/** PTP object format codes seen from Nikon bodies (ObjectKind is derived from these when the
+ *  body leaves the filename blank, which the D7100 does in PTP mode). */
+private fun kindFromFormat(format: Int): ObjectKind? = when (format) {
+    Ptp.OFC_EXIF_JPEG, 0x3800 -> ObjectKind.JPEG
+    // Nikon NEF: some firmware reports 0xB101+, others the generic "undefined" format 0x3000
+    0xB101, 0xB102, 0xB103, 0xB104, 0xB105, 0xB106, 0x3000 -> ObjectKind.RAW
+    0x300A, 0x300B, 0x300C, 0x300D -> ObjectKind.VIDEO // AVI / MP4 / QuickTime MOV
+    else -> null
+}
+
 fun PtpObjectInfo.toCameraObject(): CameraObject? {
     // Skip associations / folders
     if (format == Ptp.OFC_ASSOCIATION) return null
-    val name = filename.ifBlank { "IMG_$handle" }
+    val fmtKind = kindFromFormat(format)
+    val rawName = filename.trim()
+    // D7100 (firmware V1.02) returns an EMPTY filename in GetObjectInfo. Build a stable name
+    // from the capture time + format instead of the old "IMG_<handle>" placeholder: a JPG and
+    // its RAW sibling from one shot share the second, so they now share a base name and collapse
+    // into a single JPG+RAW gallery item instead of showing up as two identical "其它" photos.
+    val name: String = if (rawName.isNotBlank()) rawName else {
+        val stamp = captureDate.filter(Char::isDigit).take(14).takeIf { it.length >= 8 }
+            ?: handle.toString()
+        val ext = when (fmtKind) {
+            ObjectKind.JPEG -> ".JPG"
+            ObjectKind.RAW -> ".NEF"
+            ObjectKind.VIDEO -> ".MOV"
+            else -> ""
+        }
+        "IMG_$stamp$ext"
+    }
+    val kind = if (rawName.isNotBlank()) {
+        val byName = kindFromFilename(rawName)
+        if (byName == ObjectKind.OTHER && fmtKind != null) fmtKind else byName
+    } else {
+        fmtKind ?: ObjectKind.OTHER
+    }
     return CameraObject(
         handle = handle,
         filename = name,
@@ -142,7 +185,7 @@ fun PtpObjectInfo.toCameraObject(): CameraObject? {
         width = imageWidth,
         height = imageHeight,
         captureDate = captureDate,
-        kind = kindFromFilename(name),
+        kind = kind,
         modDate = modificationDate
     )
 }

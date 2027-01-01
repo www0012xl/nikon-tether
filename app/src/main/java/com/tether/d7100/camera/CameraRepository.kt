@@ -482,9 +482,9 @@ class CameraRepository(context: Context) {
             propTypes[code] = desc.dataType
             val hex = payload.take(36).joinToString(" ") { "%02X".format(it) }
             log(
-                "属性 0x%04X 可用 类型=0x%04X getSet=%d 当前=${desc.currentValue} form=%d 选项=%d 原始=[%s]"
-                    .format(code, desc.dataType, desc.getSet, desc.currentValue, desc.formFlag,
-                        desc.enumValues?.size ?: 0, hex)
+                "属性 0x%04X 可用 类型=0x%04X getSet=%d 当前=%s form=%d 选项=%d 原始=[%s]"
+                    .format(code, desc.dataType, desc.getSet, desc.currentValue.toString(),
+                        desc.formFlag, desc.enumValues?.size ?: 0, hex)
             )
             if (code == Ptp.PROP_FNUMBER) {
                 // the aperture descriptor lists what the mounted lens can do: fastest aperture
@@ -1084,8 +1084,8 @@ class CameraRepository(context: Context) {
                 log("目录读取完成：读取最新 ${out.size} 张（存储卡共 ${handles.size} 个文件，其余 $remaining 个未加载，可点「加载更多」）")
                 out.firstOrNull()?.let { o ->
                     log(
-                        "目录首项（最新）：${o.filename} 拍摄日期=「${o.captureDate}」" +
-                            "修改日期=「${o.modDate}」解析=${PhotoDates.day(o.dateRaw) ?: "失败"} ${o.width}×${o.height}"
+                        "目录首项（最新）：${o.filename}（格式 0x%04X）拍摄日期=「${o.captureDate}」".format(o.formatCode) +
+                            "修改日期=「${o.modDate}」解析=${PhotoDates.day(o.dateRaw) ?: "失败"} ${o.width}×${o.height} 类型=${o.kind}"
                     )
                 }
                 runCatching { _storage.value = s.getStorageInfo(storageId) }
@@ -3490,7 +3490,7 @@ private fun formatSettingValue(format: SettingFormat, v: Any?): String {
             2 -> "P 程序自动"
             3 -> "A 光圈优先"
             4 -> "S 快门优先"
-            else -> "0x%04X".format(n)
+            else -> "其他模式"
         }
         SettingFormat.METERING -> when (n.toInt()) {
             0x0001 -> "平均测光"
@@ -3498,12 +3498,16 @@ private fun formatSettingValue(format: SettingFormat, v: Any?): String {
             0x0003 -> "多点测光"
             0x0004 -> "点测光"
             0x0005 -> "局部测光"
-            else -> "0x%04X".format(n)
+            else -> "其他测光"
         }
         SettingFormat.FOCUS_MODE -> when (n.toInt()) {
-            0x0001 -> "手动对焦 MF"
-            0x0002 -> "自动对焦 AF"
-            else -> "0x%04X".format(n)
+            0x0001 -> "MF 手动对焦"
+            0x0002 -> "AF 自动对焦"
+            0x8010 -> "AF-S 单次伺服"
+            0x8011 -> "AF-C 连续伺服"
+            0x8012 -> "AF-A 自动切换"
+            0x8013 -> "AF-F 全时伺服"
+            else -> "其他对焦"
         }
     }
 }

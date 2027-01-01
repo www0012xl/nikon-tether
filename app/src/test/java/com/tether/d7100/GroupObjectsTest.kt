@@ -3,6 +3,8 @@ package com.tether.d7100
 import com.tether.d7100.camera.CameraObject
 import com.tether.d7100.camera.ObjectKind
 import com.tether.d7100.camera.groupObjects
+import com.tether.d7100.camera.toCameraObject
+import com.tether.d7100.ptp.PtpObjectInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,5 +76,28 @@ class GroupObjectsTest {
         val groups = groupObjects(objs)
         assertEquals(2, groups.size)
         assertEquals(1, groups.count { it.files.any { f -> f.handle == 77 } })
+    }
+
+    @Test
+    fun namelessJpgAndRawFromOneShotPairIntoSingleGroup() {
+        // D7100 PTP returns an empty filename: one shot comes back as two handles (JPEG 0x3801 and
+        // NEF 0xB101) with the same capture time — they must collapse into one JPG+RAW item
+        fun info(handle: Int, format: Int, size: Long) = PtpObjectInfo(
+            handle = handle, storageId = 1, format = format, protectionStatus = 0,
+            compressedSize = size, thumbFormat = 0, thumbCompressedSize = 0,
+            thumbWidth = 0, thumbHeight = 0, imageWidth = 6000, imageHeight = 4000,
+            parentObject = 0, filename = "", captureDate = "20270101T125908",
+            modificationDate = "20270101T125908"
+        )
+        val jpg = info(689559376, 0x3801, 7_700_000L).toCameraObject()!!
+        val raw = info(152688464, 0xB101, 26_400_000L).toCameraObject()!!
+        assertEquals(ObjectKind.JPEG, jpg.kind)
+        assertEquals(ObjectKind.RAW, raw.kind)
+        assertEquals("IMG_20270101125908.JPG", jpg.filename)
+        assertEquals("IMG_20270101125908.NEF", raw.filename)
+        val groups = groupObjects(listOf(jpg, raw))
+        assertEquals(1, groups.size)
+        assertTrue(groups[0].hasBoth)
+        assertEquals("JPG+RAW", groups[0].badge)
     }
 }

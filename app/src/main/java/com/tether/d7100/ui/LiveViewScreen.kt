@@ -41,12 +41,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -210,6 +212,19 @@ fun LiveViewScreen(
 
     // ---- parameter boxes
     var activeCode by remember { mutableStateOf<Int?>(null) }
+    // long-press on a parameter box opens the full option list for that box
+    var pickerCode by remember { mutableStateOf<Int?>(null) }
+    fun lockedOf(code: Int): Boolean {
+        val mode = (settings.firstOrNull { it.code == Ptp.PROP_EXPOSURE_PROGRAM }?.rawValue as? Number)?.toInt()
+        return when (code) {
+            // in P/S the body chooses the aperture; in P/A the body chooses the shutter; in M there
+            // is no exposure compensation - lock those boxes instead of failing the write
+            Ptp.PROP_FNUMBER -> mode == 2 || mode == 4
+            Ptp.PROP_EXPOSURE_TIME -> mode == 2 || mode == 3
+            Ptp.PROP_EXPOSURE_BIAS -> mode == 1
+            else -> false
+        }
+    }
     val overrides = remember { mutableStateMapOf<Int, SettingOption>() }
     var paramMsg by remember { mutableStateOf<String?>(null) }
     val writeChannel = remember { Channel<ParamWrite>(Channel.CONFLATED) }
@@ -604,6 +619,8 @@ fun LiveViewScreen(
                                     valueLabel = labelOf(st),
                                     active = activeCode == st.code,
                                     compact = true,
+                                    enabled = !lockedOf(st.code),
+                                    onLongPress = { pickerCode = st.code },
                                     onActivate = { activate(st) },
                                     onCycle = {
                                         activeCode = null
@@ -756,6 +773,8 @@ fun LiveViewScreen(
                                             valueLabel = labelOf(st),
                                             active = activeCode == st.code,
                                             compact = false,
+                                            enabled = !lockedOf(st.code),
+                                            onLongPress = { pickerCode = st.code },
                                             onActivate = { activate(st) },
                                             onCycle = {
                                                 activeCode = null
@@ -778,6 +797,8 @@ fun LiveViewScreen(
                                             valueLabel = labelOf(st),
                                             active = activeCode == st.code,
                                             compact = false,
+                                            enabled = !lockedOf(st.code),
+                                            onLongPress = { pickerCode = st.code },
                                             onActivate = { activate(st) },
                                             onCycle = {
                                                 activeCode = null
@@ -873,6 +894,128 @@ fun LiveViewScreen(
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium
                         )
+                    }
+                }
+            }
+        }
+        // ---- long-press option picker: every mode/number box can pop its full choice list
+        val pickerSt = pickerCode?.let { code -> settings.firstOrNull { it.code == code } }
+        if (pickerSt != null) {
+            ParamOptionsSheet(
+                st = pickerSt,
+                currentLabel = labelOf(pickerSt),
+                onPick = { opt ->
+                    overrides[pickerSt.code] = opt
+                    writeChannel.trySend(ParamWrite(pickerSt.code, opt.value))
+                    pickerCode = null
+                },
+                onDismiss = { pickerCode = null }
+            )
+        }
+    }
+}
+
+/**
+ * Bottom sheet listing every option of one parameter box. Opened by long-pressing the box; the
+ * plain tap still cycles to the next choice and numeric boxes still drag.
+ */
+@Composable
+private fun ParamOptionsSheet(
+    st: CameraSetting,
+    currentLabel: String,
+    onPick: (com.tether.d7100.camera.SettingOption) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable(
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.62f)
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .background(Color(0xFF1C1D21))
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = st.label,
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "当前：$currentLabel · 共 ${st.options.size} 个选项",
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = 12.sp
+                    )
+                }
+                Pressable(onClick = onDismiss, scaleDown = 0.9f) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(Color.White.copy(alpha = 0.10f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                st.options.forEach { opt ->
+                    val selected = opt.selected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) LiveGreen.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                            .clickable { onPick(opt) }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = opt.label,
+                            color = if (selected) LiveGreen else Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (selected) {
+                            Text(
+                                text = "当前",
+                                color = LiveGreen,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
@@ -1457,10 +1600,13 @@ private fun ParamChip(
     onActivate: () -> Unit,
     onCycle: () -> Unit,
     onAdjust: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onLongPress: () -> Unit = {}
 ) {
     val numeric = st.code in NUMERIC_PARAM_CODES
-    val interactive = st.editable && st.options.size > 1
+    val hasOptions = st.editable && st.options.size > 1
+    val interactive = hasOptions && enabled
     val shape = RoundedCornerShape(if (compact) 12.dp else 14.dp)
     val jellyX = remember { Animatable(1f) }
     val jellyY = remember { Animatable(1f) }
@@ -1470,6 +1616,7 @@ private fun ParamChip(
     val latestActivate by rememberUpdatedState(onActivate)
     val latestCycle by rememberUpdatedState(onCycle)
     val latestAdjust by rememberUpdatedState(onAdjust)
+    val latestLongPress by rememberUpdatedState(onLongPress)
 
     LaunchedEffect(active, bounceTick) {
         val target = if (active) 1.15f else 1f
@@ -1512,13 +1659,16 @@ private fun ParamChip(
             }
             .clip(shape)
             .background(
-                if (active) LiveGreen.copy(alpha = 0.20f)
-                else Color.White.copy(alpha = if (interactive) 0.09f else 0.045f),
+                when {
+                    active -> LiveGreen.copy(alpha = 0.20f)
+                    interactive -> Color.White.copy(alpha = 0.09f)
+                    else -> Color.White.copy(alpha = 0.035f)
+                },
                 shape
             )
             .border(
                 width = 1.dp,
-                color = if (active) LiveGreen.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.12f),
+                color = if (active) LiveGreen.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f),
                 shape = shape
             )
             .then(
@@ -1544,15 +1694,21 @@ private fun ParamChip(
                                 }
                             )
                         } else {
-                            detectTapGestures(onTap = { latestActivate() })
+                            detectTapGestures(
+                                onTap = { latestActivate() },
+                                onLongPress = { latestLongPress() }
+                            )
                         }
                     }
 
                     else -> Modifier.pointerInput(st.code) {
-                        detectTapGestures(onTap = {
-                            bounceTick++
-                            latestCycle()
-                        })
+                        detectTapGestures(
+                            onTap = {
+                                bounceTick++
+                                latestCycle()
+                            },
+                            onLongPress = { latestLongPress() }
+                        )
                     }
                 }
             )
@@ -1568,7 +1724,7 @@ private fun ParamChip(
                     text = st.label,
                     fontSize = if (compact) 9.5.sp else 10.5.sp,
                     fontWeight = FontWeight.Medium,
-                    color = Color.White.copy(alpha = 0.55f),
+                    color = Color.White.copy(alpha = if (interactive) 0.55f else 0.32f),
                     maxLines = 1
                 )
                 if (active) {
@@ -1580,6 +1736,15 @@ private fun ParamChip(
                         color = LiveGreen,
                         maxLines = 1
                     )
+                } else if (!enabled && hasOptions) {
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = "锁定",
+                        fontSize = if (compact) 8.sp else 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.45f),
+                        maxLines = 1
+                    )
                 }
             }
             Spacer(Modifier.height(2.dp))
@@ -1587,7 +1752,7 @@ private fun ParamChip(
                 text = valueLabel,
                 fontSize = if (compact) 13.sp else 14.5.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (interactive) Color.White else Color.White.copy(alpha = 0.55f),
+                color = if (interactive) Color.White else Color.White.copy(alpha = 0.4f),
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
